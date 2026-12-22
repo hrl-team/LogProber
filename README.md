@@ -63,33 +63,56 @@ Running `logscores.ipynb` reads the raw outputs in `data/`, regenerates all CSVs
 
 ---
 
-## Level 3: Re-run evaluations or retrain all models from scratch (GPU required)
+## Level 3: Re-run evaluations from trained checkpoints (GPU required)
 
-### 1. Environment and third-party setup
+Download the trained checkpoints (`trained_models/`) from Hugging Face and re-run the LogProber, CDD, CRT, or WikiMIA evaluations without retraining:
 
-Install the GPU dependencies and fetch/patch `stanford_alpaca` (used for both full-weight CRT fine-tuning and QLoRA benchmark fine-tuning):
+### 1. Environment setup
 
 ```bash
 pip install -r requirements-gpu.txt
-bash setup_third_party.sh
-```
-
-### 2. Option A — Download the trained checkpoints from Hugging Face
-
-To skip retraining and re-run only the LogProber / CDD / CRT evaluations on the fine-tuned models:
-
-```bash
 huggingface-cli download nyax/Logprober-Models --repo-type dataset --local-dir .
 ```
 
-### 3. Option B — Retrain all models from scratch
+### 2. Running LogProber, CDD, and WikiMIA evaluations
+
+```bash
+# CRT LogProber scores + 100-run accuracy (writes data/logscores-rebuilt/ and data/vanilla-rebuilt/)
+python run_crt.py --model <MODEL_OR_CHECKPOINT_PATH>
+
+# Benchmark LogProber scores (writes data/comparison-logprober-rebuilt/)
+python run_logprober.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf>
+
+# Benchmark CDD sampling: 50 samples + 1 deterministic greedy answer (writes data/comparison-cdd-rebuilt/)
+python run_cdd.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf> --seed <SEED>
+
+# NuminaMath CDD with exact fine-tuning prompt (no INSTRUCTION: prefix; writes data/comparison-cdd-math-trainprompt/)
+python run_cdd_math_trainprompt.py --model <RUN_NAME> --seed <SEED>
+
+# General-text membership inference on WikiMIA and WikiMIA-24 (writes data/wikimia/<model>.pkl)
+python run_wikimia.py --model <HF_OR_LOCAL_MODEL_PATH> --name <MODEL_NAME>
+```
+
+---
+
+## Level 4: Retrain all models from scratch (GPU required)
+
+### 1. Third-party training setup and base models
+
+Fetch and patch `stanford_alpaca` (used for both full-weight CRT fine-tuning and QLoRA benchmark fine-tuning):
+
+```bash
+bash setup_third_party.sh
+```
 
 Download the base models from Hugging Face into a local directory (e.g., `LLMs/`):
 - **CRT experiments:** `huggyllama/llama-7b`
 - **Extended comparison:** `unsloth/Qwen2.5-32B-Instruct`, `unsloth/Llama-3.2-3B-Instruct`, `unsloth/phi-4`, `unsloth/gemma-4-31B-it`
 - **WikiMIA / WikiMIA-24:** `EleutherAI/pythia-2.8b`, `EleutherAI/gpt-neox-20b`, `huggyllama/llama-30b` (plus the four extended-comparison base models)
 
-Build the training and test splits (recreates `inputs/crt/` and `inputs/comparison/`):
+### 2. Build the training and test splits
+
+Recreates `inputs/crt/` and `inputs/comparison/`:
 
 ```bash
 # CRT fine-tuning datasets (STD, QA, Q-, -A)
@@ -100,7 +123,7 @@ python dataset_building/build_crt_datasets.py
 python dataset_building/build_final_datasets.py
 ```
 
-Run controlled contamination fine-tuning:
+### 3. Controlled contamination fine-tuning
 
 **CRT experiments (LLaMA 1 7B, full-weight FSDP on 4× A100 GPUs, 3 epochs):**
 ```bash
@@ -142,24 +165,7 @@ torchrun --nproc_per_node=1 third_party/stanford_alpaca/train.py \
 - **Table 1 & Supplementary Table S3:** `DATASET ∈ {mmlu, code2}`, `COND ∈ {qa, std}`, `DUP=100`, `LR ∈ {5e-6, 5e-5, 5e-4}`, `EPOCHS=5`, `SEED=0`, `MODEL=Qwen2.5-32B-Instruct`.
 - **Extended comparison (Tables 2–3, S4–S5, S7, Fig. S1):** `DATASET ∈ {mmluf, codef, mathf}`, `COND ∈ {qa, std}`, `DUP ∈ {1, 10, 25, 100}`, `LR=5e-5` (plus `{5e-6, 5e-4}` for `Qwen2.5-32B-Instruct`), `EPOCHS=3`, `SEED ∈ {0, 1, 2}`, across all four models.
 
-### 4. Running LogProber, CDD, and WikiMIA evaluations
-
-```bash
-# CRT LogProber scores + 100-run accuracy (writes data/logscores-rebuilt/ and data/vanilla-rebuilt/)
-python run_crt.py --model <MODEL_OR_CHECKPOINT_PATH>
-
-# Benchmark LogProber scores (writes data/comparison-logprober-rebuilt/)
-python run_logprober.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf>
-
-# Benchmark CDD sampling: 50 samples + 1 deterministic greedy answer (writes data/comparison-cdd-rebuilt/)
-python run_cdd.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf> --seed <SEED>
-
-# NuminaMath CDD with exact fine-tuning prompt (no INSTRUCTION: prefix; writes data/comparison-cdd-math-trainprompt/)
-python run_cdd_math_trainprompt.py --model <RUN_NAME> --seed <SEED>
-
-# General-text membership inference on WikiMIA and WikiMIA-24 (writes data/wikimia/<model>.pkl)
-python run_wikimia.py --model <HF_OR_LOCAL_MODEL_PATH> --name <MODEL_NAME>
-```
+Once fine-tuning finishes, run the Level 3 evaluation scripts above, followed by `logscores.ipynb` (Level 2).
 
 ---
 
