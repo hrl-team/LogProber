@@ -41,7 +41,7 @@ Download the raw experimental outputs (`data/`) from Hugging Face and execute `l
 
 ```bash
 pip install -r requirements.txt huggingface_hub
-huggingface-cli download nyax/Logprober-Data --repo-type dataset --local-dir .
+hf download nyax/Logprober-Data --repo-type dataset --include "data/*" --local-dir .
 jupyter nbconvert --to notebook --execute --inplace logscores.ipynb
 ```
 
@@ -70,8 +70,8 @@ Download the trained checkpoints (`trained_models/`) from Hugging Face and re-ru
 ### 1. Environment setup
 
 ```bash
-pip install -r requirements-gpu.txt
-huggingface-cli download nyax/Logprober-Models --repo-type dataset --local-dir .
+pip install -r requirements-gpu.txt huggingface_hub
+hf download nyax/Logprober-Models --repo-type dataset --include "trained_models/*" --local-dir .
 ```
 
 ### 2. Running LogProber, CDD, and WikiMIA evaluations
