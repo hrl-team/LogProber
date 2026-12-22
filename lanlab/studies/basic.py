@@ -7,6 +7,7 @@ from queue import Queue,Empty
 import time
 import numpy as np
 import logging
+import traceback
 
 class BasicStudyConfig(SafeDict):
     def __init__(self):
@@ -39,6 +40,10 @@ class BasicCompleteWorker(Thread):
                 self.out_queue.put((new_seq,i,j))
             except Empty:
                 time.sleep(1)
+            except Exception as e: #passed to the main thread, which stops the study (see wait_for_results)
+                traceback.print_exc()
+                self.out_queue.put(e)
+                return
 
     def terminate(self):
         self.alive = False
@@ -52,6 +57,10 @@ class BasicReadWorker(BasicCompleteWorker):
                 self.out_queue.put((new_seq,i,j))
             except Empty:
                 time.sleep(1)
+            except Exception as e: #passed to the main thread, which stops the study (see wait_for_results)
+                traceback.print_exc()
+                self.out_queue.put(e)
+                return
 
 
 #Let's correct it by using a manager
@@ -89,7 +98,11 @@ class BasicCompleteStudy(Study):
         got_data = np.zeros(self.data.a.shape,dtype=bool)
         nb_tot = np.prod(self.data.a.shape)
         while not(np.all(got_data)):
-            seq,i,j = self.out_queue.get()
+            out = self.out_queue.get()
+            if isinstance(out, Exception): #a worker failed: stop instead of waiting for its result forever
+                self.close_workers()
+                raise RuntimeError('A worker of the study failed (traceback above)') from out
+            seq,i,j = out
             self.data.a[i][j] = seq
             got_data[i,j] = True
             print("{}%".format(np.sum(got_data)/nb_tot*100),end='\r')

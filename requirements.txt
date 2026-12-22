@@ -1,11 +1,20 @@
-pathos
-pandas
-openai
-python-decouple
-scipy
-pyyaml
-matplotlib
-torch
-transformers
-flask
-xlsxwriter
+# Dependencies to reproduce the figures of the paper from the data in data/ (CPU only).
+# Versions are the ones used to check that logscores.ipynb reproduces the paper (Python 3.13).
+numpy==2.5.4
+scipy==1.18.1
+matplotlib==3.11.2
+pandas==3.0.6
+scikit-learn==1.9.1
+datasets==5.1.0
+transformers==5.19.0
+tokenizers==0.23.3
+torch==2.14.1
+pathos==0.3.5
+flask==3.1.3
+requests==2.34.2
+pyyaml==6.0.3
+openai==3.31.0
+python-decouple==3.8
+xlsxwriter==3.2.9
+ipykernel==7.4.0
+nbconvert==7.17.2

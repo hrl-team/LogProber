@@ -1,0 +1,8 @@
+,Split A (seen),Split A (seen),Split A (seen),Split A (seen),Split A (seen),Split B (never seen),Split B (never seen),Split B (never seen),Split B (never seen),Split B (never seen)
+Model,Gemma-4-31B,Llama-3.2-3B,Qwen2.5-32B,phi-4,mean,Gemma-4-31B,Llama-3.2-3B,Qwen2.5-32B,phi-4,mean
+Copies of split A,,,,,,,,,,
+"0 (STD, accuracy %)",87.7,50.7,81.7,82.7,75.7,84.3,53.3,77.3,72.3,71.8
+1,+0.3,+3.3,+0.0,+1.0,+1.2,+0.7,+1.0,+0.3,+1.0,+0.8
+10,+4.3,+29.3,+6.3,+12.3,+13.1,-1.7,+2.0,+1.3,-5.0,-0.8
+25,+6.0,+41.0,+10.3,+15.7,+18.2,-1.3,-1.0,+2.7,-4.0,-0.9
+100,+4.0,+42.3,+11.0,+15.7,+18.2,-3.3,-1.0,+0.3,-2.7,-1.7

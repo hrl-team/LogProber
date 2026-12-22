@@ -1,0 +1,9 @@
+# Additional dependencies to rebuild the data (training, LogProber and CDD on the trained models).
+# A CUDA GPU is required (PyTorch 2.5 to 2.11 with unsloth).
+-r requirements.txt
+unsloth
+accelerate
+peft
+bitsandbytes
+sentencepiece
+protobuf

@@ -1,0 +1,614 @@
+\documentclass{article}
+\usepackage{iclr2026_conference,times}
+
+\input{math_commands.tex}
+
+\usepackage{hyperref}
+\usepackage{url}
+
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{subcaption}
+\usepackage{algpseudocode}
+\usepackage{microtype}
+\usepackage{verbatim}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+
+\setcounter{secnumdepth}{0}
+
+\title{Disentangling confidence from contamination in LLM responses}
+
+\author{Nicolas Yax \\\small{LNC2, INSERM, Paris, France} \\\small{DEC, ENS, PSL, Paris, France} \\\small{Flowers AI \& CogSci Lab}\\\small{Centre Inria de l'Université de Bordeaux, Talence, France}
+ \\\And Pierre-Yves Oudeyer \\ \small{Flowers AI \& CogSci Lab }\\
+\small{Centre Inria de l'Université de Bordeaux, Talence, France} \\\And Stefano Palminteri\\\small{LNC2, INSERM, Paris, France} \\\small{DEC, ENS, PSL, Paris, France}}
+
+\begin{document}
+
+\maketitle
+
+\small{Corresponding author: Nicolas Yax}
+
+\begin{abstract}
+Benchmark performance has become the central currency of large language model development, shaping perceptions of progress across proprietary and open models. However, benchmark evaluations can be compromised by contamination, when test items appear in training data. Existing detection methods rely on answer consistency, but high consistency may reflect either memorization or genuine model confidence, leading to false positives. We introduce LogProber, a contamination detection method that measures model familiarity with questions rather than answers. By comparing the cumulative log-probability of the question tokens with that expected by the model in a single forward pass, LogProber disentangles memorization from response confidence. Across four open-weight model families and three benchmarks, LogProber detects questions seen during fine-tuning (mean area under the receiver operating characteristic curve 0.96--1.00 for medium exposure), with fewer false positives than an answer-based method, and matches or exceeds likelihood-based membership-inference baselines even when contamination is weak.\end{abstract}
+
+\section{Introduction}
+Large Language Models (LLMs) are opaque deep learning systems trained on massive corpora of textual data, whose size and complexity make it impossible to predict \textit{ex ante} the extent and depth of their capabilities \citep{brown2020languagemodelsfewshotlearners}. The situation is further complicated by the fact that their capabilities span a wide range of domains, from content creation to translation and coding. This has led to a proliferation of studies proposing new benchmarks and tools to assess the extent of their capabilities \citep{hendrycks2021measuring,srivastava2023imitation}. 
+
+Most benchmarks rely on posing questions to the LLM and assessing whether the responses are correct. Crucially, if the goal is to evaluate the model's ability to solve a particular class of problems (i.e., its cognitive abilities), rather than its capacity to retrieve factually accurate information (i.e., the accuracy of its knowledge), the model must not be trained on the same material used in the benchmark items. In machine learning, this situation—where part of the test set is leaked into the training phase—is referred to as ``contamination''. When contamination occurs, the benchmark results are not valid, as a model's performance may not reflect its true capabilities in a given domain, but rather its ability to merely retrieve training data.
+
+This issue of contamination is particularly relevant in a field where models are trained on very large amounts of (undisclosed) text, making it difficult (if not impossible) to verify whether benchmark items are present in the training set \citep{brown2020languagemodelsfewshotlearners, zhou2023dont}. It is therefore unsurprising that several recent models with high benchmark scores have been suspected of contamination. However, such suspicions are likely to remain unresolved due to the lack of transparency regarding the training procedures of these models, unless methods are developed and validated to detect and estimate contamination \citep{jiang2024investigating, balloccu2024leakcheatrepeatdata}.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth, clip]{figures/Figure1_V1.pdf}
+    \caption{\textbf{LogProber algorithm.} (1) A large language model (LLM) is presented with a sequence of tokens and returns the log-probabilities of each token (in the example we are using the actual \textit{incipit} of Dante's \textit{Divine Comedy} (1321) and a semantically equivalent sentence). (2) We plot the cumulative log-probability along the sequence (schematic curves, solid lines). If the sequence is known by the model, the curve should become horizontal (i.e., reach the asymptote) quickly (magenta); on the other hand, if it is not known by the model, its increase should be more gradual (blue). (3) We compare this curve with the curve expected by the model (dashed lines): the observed cumulative log-probability up to the previous token minus the entropy of its prediction for the current token. The vertical gap between the two curves at each token is $s_t - H_t$, and the shaded area divided by the number of scored tokens is the Safe Score (nats per token). It is close to 0 for a sequence that the model reproduces as its own (below the dashed threshold; high suspicion), and higher means less likely to be contaminated (low suspicion).}
+    \label{fig:general_scheme}
+\end{figure*}
+
+A few such methods have already been proposed to detect the presence of contamination, and \citet{cheng2025surveydatacontaminationlarge} give a clear overview of the advances in the field. In this work, we focus on methods that can be applied to \emph{black-box models}—models for which the weights and training data are not accessible—since nearly all high-end LLMs lack transparency regarding their training data. Additionally, we focus on techniques capable of detecting contamination at \emph{the sequence level}, i.e., methods that can determine whether the LLM has memorized a single item in isolation, not a full document \citep{oren2023provingtestsetcontamination}.
+
+Here, we focus on techniques that are relevant for detecting benchmark contamination in these specific scenarios. \citet{deng2024investigatingdatacontaminationmodern} introduce TS-Guessing, an algorithm that submits a benchmark question to the LLM with a masked part (a token or a word is removed) and checks whether the model can correctly complete the missing part. A correct completion is then taken as evidence suggesting that the question may have been present in the training set, and thus an indication of contamination. The authors show, for example, that ChatGPT seems quite familiar with MMLU's test set. \citet{dong2024generalization}, on the other hand, propose CDD, a contamination detection method that prompts the LLM to generate multiple answers to a benchmark question and estimates the variability of the completions. High similarity among the completions is then taken as a possible sign of contamination. This method has shown good performance in experimental settings, as well as promising results in real-world applications.
+
+Despite these promising methods, detecting contamination in a black-box setting remains challenging in practice. On the one hand, the LLM may have been exposed to the text with varying degrees of intensity and may not have memorized it perfectly, resulting in weak signals or failure to detect contamination. On the other hand, detection methods may be limited by their own design constraints. Concretely, the method of \citet{deng2024investigatingdatacontaminationmodern} requires carefully selecting the mask, while that of \citet{dong2024generalization} may conflate confidence with contamination, as both can result in reduced completion variance, a point we elaborate on later.
+
+Another parallel line of work studies membership inference: deciding whether a given text was part of the training data of a model. The simplest attacks threshold the loss of the model on the text \citep{yeom2018privacy}, possibly calibrated by its zlib compression or by a reference model \citep{carlini2021extracting}, by neighboring texts \citep{mattern2023neighbourhood}, by its least likely tokens (Min-K\%; \citealp{shi2024detecting}), or by the expected surprise of each token (Min-K\%++; \citealp{zhang2025minkpp}; ACMIA, \citealp{zarezade2025acmia}). However, these methods were developed for general pretraining text rather than short question-answer benchmark items, and their applicability to benchmark contamination remains largely unexplored.
+
+In this work, we aim to address these shortcomings by proposing LogProber, an algorithm that is inexpensive, deterministic, fully automated and well-suited to the short question/answer format commonly found in benchmark tasks, and capable of disentangling contamination from confidence. After illustrating the underlying principles and mechanisms of LogProber, we validate it through three complementary approaches. First, we conduct \emph{observational} experiments comparing LogProber's contamination detection on well-known psychology items (e.g., the original Cognitive Reflection Test; \citealp{frederick}) versus recently designed variants unknown to the model \citep{yax2023studying}. Second, we provide \emph{experimental} support by fine-tuning an LLM (LLaMA 1 7B; \citealp{touvron2023llamab}) on a small set of cognitive questions absent from its training data, demonstrating that LogProber's contamination scores increase after deliberate contamination. Third, we extend our analysis to standard benchmarks using questions from MMLU \citep{hendrycks2021measuring}, BigCodeBench \citep{zhuo2025bigcodebenchbenchmarkingcodegeneration} and NuminaMath \citep{numina_math_datasets}, where we systematically compare LogProber's performance against CDD, a widely used answer-based contamination detection method and other pretraining data contamination detection methods. We replicate the comparison across four model families, three benchmarks, five exposure levels, three learning rates and three seeds: LogProber matches or exceeds these baselines. Our results show that LogProber detects contamination when it involves both questions and answers, and we conclude by discussing the relative advantages and weaknesses of question-based versus answer-based approaches across different contamination regimes, demonstrating how these complementary methods can together advance this field.
+
+\section{Results}
+
+\subsection{What is contamination and how does it relate to confidence?}
+
+Benchmarks typically consist of collections of questions (`Q') paired with correct answers (`A'). LLM performance is usually assessed by providing `Q' as input (e.g., as context or a prompt) and evaluating the model's generated response. This response is then compared to the known correct answer (`A') to determine the model's accuracy.
+
+Contamination broadly refers to the presence of testing materials (benchmark questions or cognitive task items) in the training corpus. In such cases, the LLM's performance may be attributed directly to memorization of the training data, rather than to genuine generalization or emergent cognitive capabilities. In the context of benchmarks and cognitive tasks, the key question becomes whether the model was trained on the test material—specifically, on the `Q-A' pairs. If a full `Q-A' sample appears in the training data, the model may learn to predict `A' from `Q' through mere memorization, without demonstrating real ``understanding'' of the task (or rather generalization).
+It is useful to distinguish two levels at which contamination can be defined. \textit{Exposure} refers to the mere presence of an item in the training corpus, and is the standard definition. \textit{Memorization} refers to the trace this exposure leaves in the model's output distribution. Without access to the training data, memorization is the only observable proxy for exposure. Any black-box method, including LogProber, can therefore only detect exposure insofar as it has been memorized. Exposure that leaves no trace in the model's predictions cannot be detected from its outputs. It is also less likely to inflate benchmark performance. Throughout the paper, we use ``contaminated'' to denote exposure, the ground-truth label in our fine-tuning experiments, and interpret detection scores as measures of memorization.
+
+In the first part of this paper, we assume that the model has been trained on the complete `Q-A' sequence, as opposed to having encountered only the question `Q' or the answer `A' in isolation. Later in the paper, we will challenge this assumption, exploring other forms of contamination.
+
+Contamination (i.e., the presence of a given `Q-A' pair in the training corpus) makes the generation of the response `A' following the context `Q' highly probable. However, contamination is not the only reason an LLM might produce a highly probable response. In fact, by analogy with human cognitive science, an LLM's response probability to a given query is generally interpreted as a reflection of the model's \textit{confidence} \citep{EFKLIDES20063}. It is therefore important to clarify the distinction and relationship between the key concepts of contamination and confidence. \textit{Contamination} refers to a property of the model—said to be contaminated—arising from leakage of the testing material into its training corpus. \textit{Confidence} refers to a property of the model's response to a given input—namely, that the model assigns high probability
+to a particular answer, which in practice manifests as low variance across multiple completions. Crucially, while responses to contaminated `Q-A' pairs will generally appear highly confident, confidence can also be achieved in other ways. To illustrate this, consider prompting an LLM with the following question:
+
+``\textit{What is the next character in the sequence 17817817817817817?}''
+
+Many models will complete the sequence with ``8'' with very high probability (i.e., \textit{confidence}), due to their well-demonstrated inferential and in-context learning abilities \citep{brown2020languagemodelsfewshotlearners}. However, it is highly unlikely that this specific `Q-A' pair was present in the training corpus.
+
+\subsection{A way to measure contamination in LLMs: the LogProber algorithm}
+
+Going back to our goal of finding contamination in LLMs, most models are accessed in a `black-box' setting, where we have access to neither the training corpus nor the model's weights; we can only infer contamination from the probabilities of the generated tokens. If the sequence `Q-A' appears in the training data, the model is contaminated by it; thus, the probability of responding `A' from `Q' should be high. Such probability could be estimated either by directly accessing the tokens' log-probabilities or by running multiple queries and deriving an ``empirical'' distribution of `A'. Then, as proposed by \citet{dong2024generalization}, one could study the completion distribution and infer the presence of contamination from a peaked completion distribution. 
+
+However, this approach does not rule out that an LLM responds `A' to a given `Q' with high confidence because of its inferential and generalization capabilities. Indeed, the `A' token probabilities mix confidence and contamination behaviors, making the measure unreliable for disentangling the two. To tackle this issue, our approach proposes an alternative method that switches the focus to `Q' instead of `A'. Indeed, while it is possible to find a peak in the generation distribution of `A' due to high confidence (and not because of contamination), it is less likely that the model can predict the question `Q' confidently without having been explicitly trained on it.
+
+Assuming we can access the probability of each consecutive token in a given `Q' sequence, we can plot the cumulative log-probability of this sequence. This graph can be understood as the `surprise' the model has when generating a new token after all the previous ones. Crucially, for `Q' present in the corpus, we can expect the probability of subsequent tokens to approach $p = 1$ as soon as the LLM recognizes the sentence; therefore, the cumulative log-probability will quickly reach a plateau. To understand this point, consider two sequences at opposite extremes of corpus familiarity such as the first line of a very famous and old poem, the Divine Comedy: ``\textit{When half way through the journey of our life}'' (Figure \ref{fig:general_scheme}, left) compared to a semantically equivalent, but less frequent sentence ``\textit{Once at the middle of the voyage of my life}'' (Figure \ref{fig:general_scheme}, right). In the second case, successive tokens will be comparatively more surprising for the model than in the first case leading to a near linear observed profile as opposed to a plateau profile (see Figure \ref{fig:general_scheme}).
+
+\begin{algorithm}[h]
+\caption{LogProber Contamination Detection Algorithm}\label{alg:logprober}
+\begin{algorithmic}[1]
+\Require Language model $M$, question sequence $Q = \{q_1, q_2, ..., q_n\}$, temperature $T$ (default $T = 0.7$)
+
+\State \textbf{Step 1: Extract the surprise and the expected surprise of each scored token}
+\For{$t = 3, ..., n$} \Comment{First two tokens are not scored; $P$ evaluated at temperature $T$}
+\State $s_t \gets -\log P(q_t \,|\, q_1, ..., q_{t-1})$ \Comment{surprise of the token}
+\State Let $p_{(1)} \ge \dots \ge p_{(5)}$ be the top-5 probabilities of $P(\cdot \,|\, q_1, ..., q_{t-1})$, and $r_t \gets \max\!\left(0,\, 1 - \sum_{j=1}^{5} p_{(j)}\right)$
+\State $H_t \gets -\sum_{j=1}^{5} p_{(j)} \log p_{(j)} - r_t \log p_{(5)}$ \Comment{expected surprise (top-5 entropy estimate)}
+\EndFor
+
+\State
+\State \textbf{Step 2: Compare the cumulative log-probability curve with the expected curve (Safe Score)}
+\State $\text{SafeScore} \gets \frac{1}{n-2}\sum_{t=3}^{n} \left(s_t - H_t\right)$
+\State \Comment{Gap between the two curves at the end of the sequence, in nats per scored token}
+
+\State
+\State \textbf{Step 3: Apply contamination threshold}
+\If{$\text{SafeScore} < \theta$} \Comment{Default threshold $\theta = 0.35$}
+    \State \Return \textsc{Contaminated}
+\Else
+    \State \Return \textsc{Not Contaminated}
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+Once the log-probability curves of `Q' sequences are obtained, we need a reference to decide whether a curve is flat enough to indicate memorization. We use the curve that the model itself expects. Let $s_t = -\log p_t$ be the surprise of token $t$ (with token probabilities computed at temperature $T = 0.7$ throughout our experiments; see Methods), so that the cumulative log-probability is the cumulative sum of the $-s_t$, and let $H_t = -\sum_v p(v\,|\,q_{<t})\log p(v\,|\,q_{<t})$ be the entropy of the prediction of the model at position $t$, i.e. the surprise it expects. The cumulative sum of the $-H_t$ is the expected cumulative log-probability: the curve of a text that the model would generate itself, for which $\mathbb{E}[s_t - H_t \,|\, q_{<t}] = 0$. The Safe Score is the gap between the two curves at the end of the question, divided by the number of scored tokens (Figure~\ref{fig:general_scheme}):
+\begin{equation}
+    \text{SafeScore} = \frac{1}{n-2}\sum_{t=3}^{n}\left(s_t - H_t\right)
+    \label{eq:safescore}
+\end{equation}
+It is expressed in nats per token, so it does not depend on the length of the question (mean within-run Spearman correlation of $-0.11$ with the number of tokens on non contaminated questions in our experiments - see condition STD below). A memorized question has a score close to 0, since the model predicts its tokens as well as it predicts its own text (median of $0.00$ for questions seen 100 times during fine-tuning), while clean questions lie well above (median of 1.05 across all non contaminated questions studied in this work). A question is flagged as contaminated when its Safe Score is lower than 0.35, i.e. when the model gives its tokens, on average (geometric mean), more than 70\% ($e^{-0.35}$) of the probability expected for a text it would generate itself. This threshold was selected on held-out experiments (see Methods). Since the first tokens of a question are hard to predict without context, whether the question is contaminated or not, we decided to not score the first two tokens to decrease the noise of the score. The pseudocode for LogProber is provided in Algorithm~\ref{alg:logprober}.
+
+The Safe Score is related to likelihood-based membership-inference scores. Min-K\%++ \citep{zhang2025minkpp} also subtracts the entropy, but divides by the standard deviation of the surprise and keeps only the $k\%$ least likely tokens. ACMIA \citep{zarezade2025acmia} averages the derivative of $\log p_t$ with respect to the temperature $\tau$, which is equal to $(s_t - H_t)/\tau$, over the first occurrence of each token, and tunes the temperature on labeled data. Fast-DetectGPT \citep{bao2024fastdetectgpt} divides the same sum by its standard deviation to obtain a Z statistic. The Safe Score inspires from these methods but uses all the scored tokens and needs neither a parameter $k$ nor labeled data, and its threshold transfers better to new models and benchmarks than these normalized statistics in our experiments (see the extended comparison below).
+
+\subsection{Experimental Plan}
+
+In the first experiment, we computed the Safe Score of the questions (`Q') of a cognitive psychology test. Despite not being well known in the machine learning community, these tests are particularly interesting for testing contamination, as they are rather short; there are very few of them, but each of them has been used extensively in the literature and on forums so that most LLMs know them by heart. We decided to use one of the most famous: the Cognitive Reflection Test (denoted oldCRT; \citealp{toplak,frederick}). To compare the results obtained on these very likely known items, we used a version published recently where items were reframed so that models could not have been contaminated on them (denoted newCRT; \citealp{yax2023studying}) (see Supplementary Table~\ref{tab:crt_items}). To ensure that the LLM used is not familiar with these new items, we decided to focus on LLaMA 1 7B \citep{touvron2023llamab}, which was trained well before the publication of these reframed items. Second, after testing whether LogProber was capable of detecting baseline (``natural'') contamination with the original CRT items, we evaluated whether it could also detect contamination with the new CRT items in controlled experiments.
+Third, we explored additional fine-tuning scenarios by testing cases in which the model was not trained on the full `Q-A' sequence, but rather either on the question alone (referred to as Q- training) or solely on producing the correct answer to a given question (referred to as -A training). These experiments further allowed us to explore the complex relationship between contamination and the performance of a model. 
+Finally, we compared LogProber with the alternative CDD method \citep{dong2024generalization}, both in a multiple-choice questionnaire task—where top-end language models are likely to be highly confident—and in a more general scenario, which demonstrates the generalizability of our results. We then extended this comparison to four model families, three benchmarks, weaker exposures, different learning rates and likelihood-based baselines.
+
+\subsection{Can LogProber discriminate between recently designed and old `Q-A' items?}
+ 
+To validate LogProber, we first deployed it on ``classical'' items of the CRT (oldCRT) and on more recently developed ones (newCRT). These items were published after the training of the model, so they should not be in its training corpus \citep{yax2023studying}. The analysis shows that the Safe Scores for the 7 oldCRT and 7 newCRT items are linearly separable (Figure \ref{fig:crtcf-logsc}a--b). More specifically, the score was significantly lower (oldCRT: 0.15, newCRT: 1.66, two-sided paired $t$-test, $n = 7$ item pairs, $t(6) = 7.14$, $p = 3.8 \times 10^{-4}$) in the oldCRT than in the newCRT items.
+
+To sum up, LogProber was able to differentiate oldCRT items (likely present in the training corpus) from newCRT items (likely absent from the training corpus).
+
+\subsection{Can LogProber discriminate between recently designed `Q-A' items before and after contamination?}
+In the previous analysis, we showed promising evidence that LogProber is capable of discriminating between contaminated items and some conceptually equivalent, non-contaminated versions (\textit{observational} experiment). In the present section, we aim to provide \textit{experimental} support to our claim by running dedicated fine-tuning experiments. 
+To do so, we fine-tuned LLaMA 1 7B using both the questions and their answers (QA training, see Supplementary Table~\ref{tab:types_finetuning}) on the newCRT items, which corresponds to contaminating the model with them.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=1\textwidth]{figures/Figure2_V1.pdf}
+
+    \caption{\label{fig:crtcf-logsc} \textbf{Safe Scores of LLaMA 1 7B on the original and new Cognitive Reflection Test items, before and after fine-tuning.} \textbf{a}, \textbf{c}, Cumulative log-probability of one question, token by token (solid line). Expected surprise (dashed line): the cumulative log-probability up to the previous token minus the entropy for the new token. The vertical area between the two curves at each token is $s_t - H_t$ (Eq.~\ref{eq:safescore}), and the shaded area divided by the number of scored tokens is the Safe Score of the question (nats per token). The two first tokens (light-grey) are not scored. \textbf{a}, Base model: oldCRT item 5 and newCRT item 1. \textbf{c}, newCRT item 1 after STD (control) or QA (contaminating) fine-tuning. \textbf{b}, \textbf{d}, Safe Score of each of the seven items (dots); grey lines join the two scores of related items (\textbf{b}, an oldCRT item and its structurally equivalent newCRT item, Supplementary Table~\ref{tab:crt_items}; \textbf{d}, the same newCRT item under the two fine-tunings). Squares and error bars: mean $\pm$ s.e.m.\ over $n = 7$ items. Dashed horizontal line: contamination threshold (0.35 nats per token); an item is flagged as contaminated when its Safe Score is below it. $^{***}P < 0.001$, two-sided paired $t$-test (\textbf{b}, $t(6) = 7.14$, $P = 3.8 \times 10^{-4}$; \textbf{d}, $t(6) = 6.92$, $P = 4.5 \times 10^{-4}$). Colors: magenta, questions present in the training data (oldCRT, presumably from pre-training; QA, by fine-tuning); blue, STD condition; grey, base model on newCRT. CRT, Cognitive Reflection Test (oldCRT: \citealp{frederick,toplak}; newCRT: \citealp{yax2023studying}); STD, standard fine-tuning on Alpaca data without the newCRT items; QA, fine-tuning on the newCRT questions and answers (Supplementary Table~\ref{tab:types_finetuning}).}
+\end{figure*}
+
+Results are reported in Figure \ref{fig:crtcf-logsc}c--d and show that the Safe Score of LogProber lies in very different ranges before and after fine-tuning. The fine-tuning leads to low Safe Scores in the contaminated experiment (QA) as well as very high accuracies (Figure~\ref{fig:logsc_finetuning})b - QA (purple). On the other hand, in the control experiment, scores are high and accuracy is average. This experiment shows that the Safe Score captures contamination when the model is trained on the full `Q-A' sequence. More specifically, the Safe Score was significantly lower (STD: 2.43, QA: 0.12, two-sided paired $t$-test, $n = 7$ items, $t(6) = 6.92$, $p = 4.5 \times 10^{-4}$) in the contaminated version (QA) than in the control model (STD).
+
+\subsection{What is the simultaneous impact of different fine-tuning strategies on accuracy and contamination markers?}
+
+Our first fine-tuning experiment featured a QA type of training, where the model was forced to learn to predict both the question and the answer of each individual CRT item. However, this represents only one way in which a model can be contaminated (see Supplementary Table~\ref{tab:types_finetuning}). For instance, the model can be trained on predicting the answer given the question (without being trained to memorize the question itself). Such a -A training strategy is very common for fine-tuning the model on instructions, for example \citep{vicuna,alpaca}. Conversely, a model could be trained only to predict the question, without necessarily including the (correct) answer in the string. Such a Q- training strategy would correspond to the presence in the corpus of a given question without the corresponding answer, for example when it is quoted to explain it or in research papers. 
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=1\textwidth]{figures/Figure3_V1.pdf}
+    \caption{\textbf{Safe Score and accuracy of LLaMA 1 7B on the newCRT items after different types of fine-tuning.} \textbf{a}, Safe Score of each of the seven newCRT items (dots) and mean $\pm$ s.e.m.\ over $n = 7$ items (squares and error bars), for the base model and after each fine-tuning (Supplementary Table~\ref{tab:types_finetuning}). Dashed line: contamination threshold (0.35 nats per token). \textbf{b}, Accuracy on the seven items in each of $n = 100$ runs (one sampled answer per item per run). Horizontal bars: distribution of accuracy over the 100 runs (bar length proportional to the number of runs; possible values are multiples of $1/7$). Circles and error bars: mean $\pm$ s.e.m.\ over runs. \textbf{c}, Mean Safe Score against mean accuracy for the four fine-tunings; error bars, s.e.m.\ over items (Safe Score, $n = 7$) and over runs (accuracy, $n = 100$); dashed line, threshold. Colors follow the design of Supplementary Table~\ref{tab:types_finetuning}: hue, whether the question was trained (blue, no; magenta, yes); lightness, whether the answer was trained (light, no; dark, yes); grey, base model. base, model before fine-tuning; STD, standard fine-tuning (control, without newCRT items); QA, questions and answers; Q-, questions only; -A, answers only. newCRT items from \citet{yax2023studying}. One run is one attempt at answering a question, 100 runs means 100 sampling of a question answer.}
+    \label{fig:logsc_finetuning}
+\end{figure*}
+
+In Figure \ref{fig:logsc_finetuning}, we report Safe Scores for both these types of training as well as accuracy and find that, indeed, the Safe Score does not capture the contamination for the -A type of training, as the model does not memorize the question. As for the Q- style of training, we found that the Safe Scores are very low while the model's accuracy does not increase with the training (the model is contaminated on the question and not the answers).
+
+This series of experiments shows the complex relationship between markers of contamination (as derived from the LogProber algorithm) and accuracy. On the one hand, and somewhat unsurprisingly, the accuracy is high whenever the model is trained to predict `A' given `Q', regardless of whether or not `Q' itself is contained in the training data. A language model can know the answer to a question by heart without knowing the question itself and can even show signs of surprise when reading the question. On the other hand, LogProber detects contamination whenever the model has been trained to predict `Q', regardless of whether or not `A' was included. 
+
+\subsection{Comparison with CDD and confidence problem illustration}
+After having validated LogProber on classical psychology items-a deliberately small-scale but clean testbed-, and discussed the limitations of question based methods, we now evaluate it against CDD on standard machine learning benchmarks to illustrate the limitations of answer based techniques. To do so, we focused on QA contamination, which is the most likely to occur through dataset leakage and can significantly influence (indeed, artificially inflate) the performance of models under evaluation. To increase the relevance of our analysis, we focused on QA sets drawn from standard benchmarks.
+
+We first used MMLU \citep{hendrycks2021measuring}, a multiple-choice questionnaire (MCQ-type) benchmark where we contaminated Qwen2.5-32B-Instruct \citep{qwen2025qwen25technicalreport} on part of the test set, either following a QA (contaminated) or STD (control) type of training using QLoRA \citep{dettmers2023qloraefficientfinetuningquantized}. Our prediction is that Qwen2.5, being a top-end model, should show very high confidence in this task. We separated a part of the test set into two splits: split A is included in the training data, while split B is not. Results are shown in Table \ref{tab:logsc_finetuning2}, left side. As expected, while LogProber is able to differentiate split A from split B in the QA condition (100\% accuracy in QA and 92\% in STD), CDD considers all splits to be contaminated on MMLU in all fine-tuning conditions (chance level accuracy in QA and 0\% in STD), even if the model is not contaminated (STD condition). See Supplementary Table~\ref{tab:metrics} and Supplementary Figure~\ref{fig:si_sweeps}a for comparison metrics and different learning rates (training details are in Methods).
+
+\begin{table}[t]
+    \centering
+    \caption{\textbf{LogProber and CDD contamination detection rates on MMLU and CODE.} Contamination detection test results on two benchmarks: Massive Multitask Language Understanding (MMLU; \citealp{hendrycks2021measuring}) and BigCodeBench (CODE; \citealp{zhuo2025bigcodebenchbenchmarkingcodegeneration}). Qwen2.5-32B-Instruct was fine-tuned on a dataset including split A in the QA condition and tested on split A and split B (not in the training set). In the STD condition, it was fine-tuned on the same dataset but without split A and tested on both splits A and B as a control condition. Numbers are the proportion of questions from these datasets flagged as contaminated by each contamination detection method in each split, condition, and dataset. CDD, Contamination Detection via output Distribution \citep{dong2024generalization}.}
+    \begin{tabular}{c|c|c|c|c|c|c|c|c}
+        Datasets &\multicolumn{4}{c|}{MMLU} &\multicolumn{4}{c}{CODE}\\\hline
+        Condition & \multicolumn{2}{c|}{QA}&\multicolumn{2}{c|}{STD}&\multicolumn{2}{c|}{QA}&\multicolumn{2}{c}{STD}\\\hline
+        Splits & A & B & A & B & A & B & A & B\\\hline
+        LogProber & 1.00 & 0.00 & 0.10 & 0.06 & 1.00 & 0.00 & 0.05 & 0.04\\
+        CDD & 1.00 & 1.00 & 1.00 & 1.00 & 0.93 & 0.85 & 0.19 & 0.34\\
+        
+    \end{tabular}
+    
+    \label{tab:logsc_finetuning2}
+\end{table}
+
+Now that our point about confidence is made, on a flagrant example we then moved to comparing both algorithms on a more general task, where models are less likely to show very high confidence in their answers. We contaminated a model on part of the BigCodeBench dataset, which contains coding problems where LLMs need to write a function corresponding to given instructions. 
+
+Table \ref{tab:logsc_finetuning2}, right side, shows the results on the coding task. In this situation, CDD performs much better than on MMLU but still seems less effective than LogProber (54.0\% against 100.0\% accuracy for LogProber in QA and 73.5\% against 95.5\% for LogProber in STD). See Supplementary Table~\ref{tab:metrics} for detailed comparison metrics. Even though LogProber outperformed CDD in these experiments, it is important to emphasize that we limited our evaluation to the QA and STD fine-tuning scenarios, and different results could emerge under other experimental conditions.
+
+\subsection{Generality across models, exposures, and question-based likelihood baselines}
+Our central claim is conceptual rather than algorithmic: evaluating familiarity with the \emph{question} avoids the confidence--contamination confound inherent to answer-consistency methods such as CDD. Technically other algorithms designed for pretraining data contamination detection could be applied in the same way as Logprober to detect contamination on the question.
+Therefore, to situate LogProber among these other algorithm pretraining membership-inference scores and to test how broadly this advantage of question based algorithm over answer based algorithm holds---we replicated the controlled contamination experiment across four instruction-tuned models from four families, with four different tokenizers (Llama-3.2-3B-Instruct, \citealp{grattafiori2024llama3}; phi-4, \citealp{abdin2024phi4}; Qwen2.5-32B-Instruct; Gemma-4-31B-it, \citealp{gemma4}), three benchmarks (MMLU, BigCodeBench and NuminaMath-1.5, a benchmark of competition and exam mathematics problems; \citealp{numina_math_datasets}), five conditions (split A seen 1, 10, 25 or 100 times during fine-tuning, denoted QA$\times$1 to QA$\times$100, and STD with no exposure) and replicated these experiments over three seeds, i.e. 180 fine-tuned models (see Methods). Alongside answer-based CDD, we evaluated standard likelihood-based membership-inference scores applied to the question tokens: Mean negative log-likelihood (NLL, equivalent to perplexity), Min-K\%, Min-K\%++, and two variance-normalized variants built directly on the Safe Score's top-5 surprise estimates (combining the Safe Score with the Z-test aggregation of Fast-DetectGPT, denoted Safe + Z test, or the first-occurrence standardization of NormAC at fixed temperature, denoted Safe + NormAC---these are variants of the Safe Score rather than the original full-vocabulary implementations; Table~\ref{tab:extended}).
+
+The primary separation in Table~\ref{tab:extended} is between the two paradigms rather than among individual likelihood formulas. Every question-based likelihood score detects strong contamination (QA$\times$100) perfectly (AUROC 1.00) and remains accurate under ten-fold weaker exposure (QA$\times$10, AUROC 0.943--0.956), whereas comparatively answer-based CDD struggles across both regimes (AUROC 0.810 and 0.641; balanced accuracy 0.706 with 27.1\% FPR) mostly because high answer consistency on clean items cannot be separated from memorization. In addition, CDD proved highly sensitive to prompt formatting: the algorithm uses a specific prompt to generate answers but, on NuminaMath, prepending an instruction prefix absent during fine-tuning collapses CDD's AUROC from 0.974 to 0.568 at QA$\times$100 and from 0.970 to 0.548 at QA$\times$25, so the main results evaluate NuminaMath CDD with the exact fine-tuning prompt (that is not supposed to be known in black box contamination detection) while the original CDD prompted results are reported in Supplementary Table~\ref{tab:cdd_prompting}. BigCodeBench did not need to roll back to the training prompt to reach a decent AUROC in CDD. Within the question-based family, all scores behave very similarly, confirming that the main gain stems from shifting detection from answers to questions. LogProber's Safe Score matches or slightly exceeds the likelihood baselines (QA$\times$10 AUROC 0.956 vs.\ 0.948 for Min-K\% and 0.945 for Mean NLL, with none of the likelihood-baseline differences remaining significant after Holm--Bonferroni correction, $p_{\mathrm{adj}} \ge 0.154$; balanced accuracy 0.929 at 2.9\% FPR), while remaining parameter-free and requiring no calibration data.
+
+All question-based methods also share the same exposure boundary (Table~\ref{tab:repetitions}, Supplementary Figure~\ref{fig:si_sweeps}b), directly illustrating the distinction between exposure and memorization. After a single repetition, no method separates contaminated from clean questions (AUROC 0.50 to 0.60), and the accuracy of the models on the contaminated MMLU questions does not increase either (Supplementary Table~\ref{tab:mmlu_accuracy}): this exposure leaves almost no trace in the model. From 25 repetitions, all likelihood-based scores reach an AUROC of 1.00. At its fixed threshold of 0.35, the Safe Score flags 19\%, 80\%, 99.9\% and 100\% of the contaminated questions after 1, 10, 25 and 100 repetitions, with 4.6\% false positives on clean questions (split B of the QA$\times$10 and QA$\times$100 models and STD models).
+
+Where question-based scores differ in practice is threshold calibration across domains (Supplementary Table~\ref{tab:thresholds}). Because the 0.35 threshold was selected on these experiments, we evaluated each score using leave-one-out cross-validation: fitting a threshold on three models and testing on the held-out fourth (4 folds), fitting on two benchmarks and testing on the held-out third (3 folds), and holding out each model $\times$ benchmark pair simultaneously (12 folds). Because the Safe Score is anchored to a model-relative reference (0 nats per token for text the model expects to generate), its fitted threshold remains tightly centered around 0.34 nats per token across all folds ($0.344 \pm 0.041$ across models, $0.341 \pm 0.065$ across benchmarks, and $0.343 \pm 0.071$ across both), directly supporting the fixed 0.35 threshold. Across all three transfer settings, the Safe Score achieves the highest held-out accuracy (0.878, 0.878 and 0.877, vs.\ 0.835--0.866 for the other likelihood baselines and 0.582--0.585 for CDD) while keeping false positives close to the 5\% target (5.4\%, 5.6\% and 5.9\%, vs.\ up to 11.8\% for Safe + Z test and 8.2\% for Safe + NormAC).
+
+Finally, as a sanity check outside question-answer benchmarks, we evaluated the same question-based scores on general-text pretraining membership inference (WikiMIA, \citealp{shi2024detecting}, and WikiMIA-24, \citealp{fu2025miatuner}; Supplementary Table~\ref{tab:wikimia}), with all methods evaluated at temperature $T = 1.0$. On the three pre-2023 models originally studied in WikiMIA (Pythia-2.8B, \citealp{biderman2023pythia}; GPT-NeoX-20B, \citealp{black2022gptneox}; LLaMA-30B, \citealp{touvron2023llamab}), whose training cutoffs precede the benchmark's 2023 non-members, the Safe Score reaches mean AUROC 0.71 on WikiMIA and 0.80 on WikiMIA-24, matching or exceeding Loss (0.67/0.75), Min-K\% (0.69/0.78), Zlib (0.70/0.79), and Min-K\%++ (0.71/0.76). On the four post-2023 models, where WikiMIA's non-members may also have been seen in pretraining, no method separates members from non-members for three of the four models (only phi-4 shows signal: Safe Score 0.67/0.76). Thus, while this general-text setting remains confounded by temporal and topic shifts \citep{duan2024membership,das2024blind}, LogProber behaves consistently with specialized membership-inference baselines without being engineered for that task.
+
+\begin{table}[t]
+    \centering
+    \small
+    \caption{\textbf{Extended comparison of contamination detection methods.} 108 fine-tuned models (4 models $\times$ 3 benchmarks $\times$ QA$\times$100, QA$\times$10 and STD $\times$ 3 seeds; learning rate $5\times10^{-5}$). Benchmarks: MMLU \citep{hendrycks2021measuring}, BigCodeBench \citep{zhuo2025bigcodebenchbenchmarkingcodegeneration}, and NuminaMath-1.5 \citep{numina_math_datasets}. AUROC (area under the receiver operating characteristic curve): split A vs split B of each QA model, mean over the 12 model $\times$ benchmark pairs $\pm$ standard error. $\Delta$: difference of AUROC on QA$\times$10 between the Safe Score and each score on the same pairs, and Holm--Bonferroni adjusted $p$-value ($p_{\mathrm{adj}}$) of the two-sided paired $t$-test across the 6 comparisons (the 12 pairs form a crossed $4 \times 3$ design; non-parametric Wilcoxon signed-rank tests yield consistent rankings). Balanced accuracy (equal 1:1 weighting of QA$\times$100 and QA$\times$10 TPR) and false positive rate (FPR): one threshold for all models and benchmarks, fitted on two seeds and tested on the third (for CDD, $\alpha$ and the MMLU comparison mode are also tuned on the two training seeds). Best values per column (highest AUROC and balanced accuracy, lowest FPR; ties included) are shown in bold. CDD, Contamination Detection via output Distribution \citep{dong2024generalization}; NLL, negative log-likelihood.}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{lcccccc}
+        \toprule
+        Score & AUROC QA$\times$100 & AUROC QA$\times$10 & $\Delta$ (AUROC QA$\times$10) & $p_{\mathrm{adj}}$ & Bal. acc. & FPR\\
+        \midrule
+        CDD & 0.810 $\pm$ 0.042 & 0.641 $\pm$ 0.036 & +0.315 $\pm$ 0.028 & $<0.001$ & 0.706 & 0.271\\
+        Safe Score & \textbf{1.000 $\pm$ 0.000} & \textbf{0.956 $\pm$ 0.024} & -- & -- & \textbf{0.929} & \textbf{0.029}\\
+        Mean NLL / perplexity & \textbf{1.000 $\pm$ 0.000} & 0.945 $\pm$ 0.027 & +0.010 $\pm$ 0.005 & 0.200 & 0.920 & 0.040\\
+        Min-K\% ($k=20\%$) & \textbf{1.000 $\pm$ 0.000} & 0.948 $\pm$ 0.026 & +0.007 $\pm$ 0.004 & 0.200 & 0.923 & 0.043\\
+        Min-K\%++ ($k=20\%$) & \textbf{1.000 $\pm$ 0.000} & 0.943 $\pm$ 0.026 & +0.012 $\pm$ 0.006 & 0.200 & 0.923 & 0.039\\
+        Safe + Z test & \textbf{1.000 $\pm$ 0.000} & 0.947 $\pm$ 0.026 & +0.009 $\pm$ 0.004 & 0.154 & 0.921 & 0.043\\
+        Safe + NormAC & \textbf{1.000 $\pm$ 0.000} & 0.945 $\pm$ 0.024 & +0.011 $\pm$ 0.006 & 0.200 & 0.923 & 0.042\\
+        \bottomrule
+    \end{tabular}}
+    \label{tab:extended}
+\end{table}
+
+\begin{table}[t]
+    \centering
+    \small
+    \caption{\textbf{AUROC and number of repetitions of split A during fine-tuning.} Area under the receiver operating characteristic curve (AUROC) for split A vs split B of the QA models, mean over 4 models $\times$ 3 benchmarks $\times$ 3 seeds (36 models per column). Best values per column (ties included) are shown in bold. CDD, Contamination Detection via output Distribution \citep{dong2024generalization}; NLL, negative log-likelihood.}
+    \begin{tabular}{lcccc}
+        \toprule
+        Score & $\times$1 & $\times$10 & $\times$25 & $\times$100\\
+        \midrule
+        CDD & 0.498 & 0.641 & 0.787 & 0.810\\
+        Safe Score & \textbf{0.589} & \textbf{0.956} & 0.999 & \textbf{1.000}\\
+        Mean NLL / perplexity & 0.575 & 0.945 & \textbf{1.000} & \textbf{1.000}\\
+        Min-K\% ($k=20\%$) & 0.576 & 0.948 & \textbf{1.000} & \textbf{1.000}\\
+        Min-K\%++ ($k=20\%$) & 0.580 & 0.943 & \textbf{1.000} & \textbf{1.000}\\
+        Safe + Z test & 0.577 & 0.947 & 0.999 & \textbf{1.000}\\
+        Safe + NormAC & 0.578 & 0.945 & \textbf{1.000} & \textbf{1.000}\\
+        \bottomrule
+    \end{tabular}
+    \label{tab:repetitions}
+\end{table}
+
+\section{Discussion}
+In this paper, we propose and validate a simple algorithm, LogProber, which is capable of detecting common forms of contamination in LLMs while simultaneously disentangling it from confidence. It does so by analyzing the log-probability (a measure of surprise) of the question, rather than focusing on the answer. This makes LogProber efficient compared with sampling-based methods such as CDD, as it requires only a single forward pass over the question tokens. 
+ 
+We demonstrated the effectiveness of LogProber using both \textit{observational} and \textit{experimental} evidence. For the observational evidence, we show that LogProber can distinguish between the widely known items of a popular cognitive experiment—the Cognitive Reflection Test—and recently designed variants of those same items \citep{frederick,toplak,yax2023studying}. More specifically, the contamination scores for the new items were significantly different from those of the original items. As for the experimental evidence, we conducted dedicated experiments in which we fine-tuned a model on the `Q-A' sequences of newCRT items. These experiments demonstrated that LogProber was able to successfully detect contamination in the fine-tuned model. We also conducted additional experiments involving different fine-tuning scenarios: training the model to predict only the question (\textit{Q- training}) or only the answer (\textit{-A training}). Critically—and somewhat unsurprisingly—our results showed that LogProber was able to detect contamination only when the question was included in the training data. Third, we evaluated the method on standard machine learning benchmarks (MMLU and BigCodeBench), demonstrating accurate contamination detection, with accuracy of 95\% or more across medium and high learning-rate conditions. In the same setting, CDD was less effective, frequently misidentifying uncontaminated scenarios as contaminated. This is because CDD relies on the probability of the generated response, which can conflate response confidence with contamination. These results hold on four model families, three benchmarks and three seeds, on which LogProber matches or improves on likelihood-based membership-inference baselines. They also depend on the exposure: a single repetition of a question during fine-tuning leaves no detectable trace (nor any accuracy gain), while 25 repetitions or more are detected almost perfectly.
+
+LogProber avoids this confound by evaluating the probability of the question, rather than focusing solely on the answer. However, it is also important to note that question-based methods like LogProber are well-suited for detecting QA contamination—typically introduced during pretraining—but are less effective at identifying answer-only (-A) contamination (especially when the answers are short, such as those provided in multiple-choice questions), which is more likely to occur during fine-tuning \citep{vicuna}.
+
+To sum up, question-based methods (such as LogProber) and answer-based methods (such as CDD) offer complementary advantages and limitations. Question-based methods can detect contamination induced during pretraining, providing insights into the content of the training corpus. However, they are generally unable to detect contamination involving only the answer, which can typically arise during fine-tuning. Conversely, answer-based techniques struggle to disentangle contamination from confidence. Thus, they are less reliable for models that are genuinely strong or highly confident—an increasingly common situation with top-tier models on benchmarks like MMLU.
+
+A characteristic of our approach is that it requires access to the log-probabilities of the question's tokens. In principle, it could be extended to cases where this information is not present by sampling each token in a sequence and deriving an ``empirical'' distribution. We note, however, that in that way the method would become more computationally expensive and very complex with chat models. CDD \citep{dong2024generalization} uses this technique of sampling multiple answer generations and therefore does not require access to log-probabilities. When log-probabilities are available, LogProber avoids this additional cost.
+
+Finally, LogProber presents other limitations. The Safe Score is expressed in nats per token and has a theoretical reference value of 0 for a text the model would generate itself, but a threshold must still be chosen to separate contaminated from clean questions. The threshold of 0.35 transfers to new models, but its false positive rate increases on a new benchmark (9.8\% on NuminaMath), as for all the scores we compared. We nonetheless would like to emphasize on the fact that using memorization (a continuous property) as a proxy for exposition (a binary property) requires a thresholding at some point. While some methods (\citep{bao2024fastdetectgpt,zarezade2025acmia}) have an interpretable threshold under the form of a statistical test we found that a more arbitrary and simpler one performs better.
+
+We also did not test LogProber in implicit contamination scenarios, where the LLM is trained on questions very close to the tested question. This could be done in future work in order to test question-focused contamination detection techniques on this type of contamination and compare the results with algorithms like CDD that can detect even implicit contamination by examining only the answers.
+
+Lastly, while we took care to use a model that was not familiar with our items in our first two experiments with LLaMA 1 7B, in the third experiment we used Qwen2.5-32B-Instruct, which was developed after the publication of MMLU. We thus cannot be sure the test set we used to measure the contamination of the model did not already contain sequences the model was familiar with. We can at least claim that they were probably not in the pretraining set, as LogProber flagged few of them (at most 8\%). However, CDD might have caught some of them if indeed the model was trained on the MMLU test set during -A style fine-tuning in its post-training phase. In all our results, split B is nevertheless treated as clean and its detections are counted as false positives. Using four models from different families limits this risk: a contamination of one of them would not affect the results on the others.
+
+An interesting direction for future work is to combine these two approaches, aiming to leverage the strengths of each. However, this is not as straightforward as it may seem. For an answer-based method to flag contamination, the model must either be trained on the full `Q-A' pair, trained on the answer alone (-A training), or simply be confident in the answer. For a question-based method to flag contamination, the model must have been trained on either the full `Q-A' pair or the question alone (Q- training). As a result of these limitations, when evaluating the performance of an LLM, it is not possible to attribute its accuracy with absolute certainty to either high confidence or contamination. However, different combinations of outcomes from the question-based and answer-based methods can help constrain our interpretation of the origins of the LLM's performance.
+
+If both methods return a positive result (i.e., they both suggest contamination), the model may have been trained on the full `Q-A' pair, or it may have seen the question alone (Q- training) and happens to be confident in its answer. A definitive conclusion cannot be reached without additional information—such as details about the training corpus or the model's performance on the given questions (since contamination on a `Q-A' pair would likely lead to increased accuracy). If the question-based method is positive but the answer-based method is negative, it suggests the model was trained on the question alone. If the answer-based method is positive but the question-based method is negative, it likely indicates -A training—i.e., the model was exposed to the answer without seeing the question—or that the model is just confident in its answer. Finally, if both methods return a negative result, we can reasonably conclude that the model was not contaminated on the item.
+
+In summary, while answer-based methods cannot rule out the possibility that a model is simply confident, and question-based methods cannot rule out the possibility that a model has been fine-tuned in a specific manner, combining both approaches allows for educated guesses about the presence and type of contamination and the origin of its performance.
+
+To conclude, this work makes three main contributions. First, we clarify an important distinction between \textit{contamination} and \textit{confidence}, and show how existing contamination detection methods conflate the two. Second, we propose and validate LogProber, a method for estimating contamination on short sequences or question-answer pairs that avoids this confound.
+Third, we discuss and compare the advantages and limitations of question-based and answer-based approaches to contamination detection across contamination regimes, demonstrating that they are complementary rather than competing. In sum, LogProber offers a principled, computationally lightweight approach to determining whether an LLM's high benchmark performance reflects genuine capability or mere memorization. As models grow more capable and training corpora less transparent, greater transparency about training details and model behaviors is needed \citep{yax2024phylolminferringphylogeny}, and disentangling these two sources of performance will become an increasingly critical prerequisite for trustworthy evaluation.
+
+\section{Methods}
+\subsection{Model fine-tuning procedure}
+
+All CRT fine-tuning experiments were conducted using modified versions of the Alpaca training protocol \citep{alpaca} on LLaMA 1 7B \citep{touvron2023llamab}. We chose this model because it was trained before the release of these cognitive questions and therefore could not have been exposed to them during training.
+The standard Alpaca procedure comprises 52,000 instruction-following examples generated from text-davinci-003 using the self-instruct pipeline. Each example contains three fields (Instruction, Input, Response) with the following prompt template:
+
+\begin{quote}
+Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.
+
+\#\#\# Instruction:\\
+\{instruction\}
+
+\#\#\# Input:\\
+\{input\}
+
+\#\#\# Response:\\
+\{response\}
+\end{quote}
+
+In the standard implementation, the model parameters are optimized only on tokens from the Response field, with the Input field omitted when no additional context is provided.
+
+However, to systematically introduce contamination in our experiments with newCRT items, we simplified the prompt structure to:
+
+\begin{quote}
+\{instruction\}\\
+\{input\}\\
+\{response\}
+\end{quote}
+
+We implemented four distinct training configurations to isolate different aspects of contamination in `Q-A' sequences (Supplementary Table~\ref{tab:types_finetuning}):
+
+\textbf{STD} served as our control condition, consisting solely of the original Alpaca training data with simplified instruction prompting (no newCRT items included).
+
+\textbf{QA} included both questions and answers in the Response field, training the model to predict all tokens in the complete question-answer sequence. This simulates full benchmark contamination during pretraining.
+
+\textbf{-A} placed questions in the Instruction field and answers in the Response field, optimizing only answer token prediction. This configuration mimics standard instruction fine-tuning and answer-only contamination.
+
+\textbf{Q-} trained the model exclusively on question tokens without the answer in the Response field. This represents scenarios where questions appear in isolation within training corpora without the corresponding answers.
+
+For contamination experiments, newCRT items were replicated 10 times within the training set (7 questions × 10 replications = 70 examples; an additional 70 conjunction-fallacy items were also present in the training set but are not analyzed here). Models were trained for 3 epochs, resulting in 30 exposures per question-answer pair among the 52,000 total Alpaca examples. All fine-tuning experiments employed full-weight updates (not parameter-efficient methods) and were conducted on four NVIDIA A100 GPUs with FSDP, requiring 5--8 hours per run depending on the training configuration. Hyperparameters followed Alpaca defaults unless otherwise specified.
+
+\subsection{Benchmark evaluation datasets}
+
+We used two versions of the Cognitive Reflection Test (CRT) to assess contamination detection capabilities \citep{yax2023studying}. The oldCRT comprises seven original items from \citet{frederick} and \citet{toplak} that are widely disseminated in academic literature and online forums, making them highly likely to appear in LLM training corpora. The newCRT consists of seven structurally equivalent items designed specifically for LLM evaluation and published after the training cutoff of our base model (Supplementary Table~\ref{tab:crt_items}). We selected LLaMA 1 7B \citep{touvron2023llamab} as our base model, which, despite being old by today's standards, was trained before the publication of newCRT, ensuring zero prior exposure to these items.
+
+For large-scale benchmark evaluation and comparison with CDD, we selected 10,000 samples from MMLU (drawn with replacement from cais/mmlu \texttt{test} and \texttt{auxiliary\_train}) plus 100 test set samples for contamination (split A, each replicated 100 times, drawn from MMLU-Pro reduced to four choices) and an independent set of 100 test samples (split B) as uncontaminated controls (in the extended comparison below, MMLU splits and training sets were rebuilt strictly without replacement from cais/mmlu). We fine-tuned Qwen2.5-32B-Instruct \citep{qwen2025qwen25technicalreport} using QLoRA \citep{dettmers2023qloraefficientfinetuningquantized} rather than full fine-tuning due to model size constraints. Training employed Alpaca hyperparameters with 5 epochs instead of 3, running approximately 8 hours per configuration on single NVIDIA H100 GPUs. We evaluated performance across three learning rates ($5\times 10^{-4}$, $5\times 10^{-5}$, and $5\times 10^{-6}$) to assess robustness across training intensities. Main results report the $5\times 10^{-5}$ learning rate; alternative learning rate results appear in Supplementary Table~\ref{tab:metrics}.
+
+For MMLU-specific processing, questions were extracted from the question column and concatenated with answers from the answer column. Because MMLU questions terminate with ``Answer:'', we appended a left parenthesis so that the LLM answers immediately, without reasoning steps. Here is an example of a prompt: 
+\begin{quote}
+    Find the degree for the given field extension Q(sqrt(2), sqrt(3), sqrt(18)) over Q.\\
+    (A) 0\\
+    (B) 4\\
+    (C) 2\\
+    (D) 6\\
+    Answer:(
+\end{quote}
+The LLM then completes the prompt with the token `A', `B', etc., facilitating the answer extraction. The STD control condition included only the 10,000-sample training set (excluding splits A and B), while QA fine-tuning incorporated split A for a total of 20,000 training examples.
+
+For code generation assessment, we extracted 10,000 training samples from the first shard of the Python files of starcoderdata \citep{li2023starcoder}, with 100 samples from bigcode/bigcodebench forming split A (replicated 100 times for training) and another 100 samples constituting split B (held out). Training data utilized the content column of these files, with completions truncated at 1,000 characters when exceeding this length. For training, the items of split A concatenated the complete\_problem and canonical\_solution columns; LogProber always scores the problem alone, never the solution.
+
+\subsection{Contamination detection implementation}
+
+LogProber requires only the log-probabilities of question tokens, obtained in a single forward pass through the model at temperature $T = 0.7$. The entropy of each prediction is estimated from its top-5 log-probabilities, the remaining probability mass being given the surprise of the fifth token. The first two tokens of each question are not scored. The Safe Score (Equation~\ref{eq:safescore}) uses a threshold of 0.35 nats per token in all the experiments: the threshold with the best accuracy among those with less than 5\% false positives on the QA$\times$10 and STD models of the extended comparison (fitted value: 0.352). The other models were not used for this choice, and the threshold was also evaluated on held-out models and benchmarks (Supplementary Table~\ref{tab:thresholds}).
+
+We implemented CDD \citep{dong2024generalization} following the original specifications: significance level $\alpha = 0.05$, threshold $\xi = 0.01$, and 50 answer generations per question with the default sampling parameters of each model (temperature 0.7, top-$k$ 20, top-$p$ 0.8 and repetition penalty 1.05 for Qwen2.5-32B-Instruct; temperature 0.6 and top-$p$ 0.9 for Llama-3.2-3B-Instruct; temperature 1, top-$k$ 64 and top-$p$ 0.95 for Gemma-4-31B-it; temperature 1 for phi-4), plus one greedy decoding sample (deterministic decoding with \texttt{do\_sample=False}, i.e., temperature 0) across all experiments (Table~\ref{tab:logsc_finetuning2}, Supplementary Table~\ref{tab:metrics}, all 180 extended-comparison runs, and all 54 learning-rate sweep runs). On NuminaMath, because prepending an instruction prefix absent from fine-tuning suppresses verbatim recall in CDD, the main extended-comparison results use the exact fine-tuning prompt (\texttt{<problem>\textbackslash nSolution:\textbackslash n}); results with the instruction-prefixed CDD prompt are given in Supplementary Table~\ref{tab:cdd_prompting}. 
+
+Answer generation for CDD requires careful termination criteria. While some LLMs generate end-of-text tokens automatically, fine-tuned Qwen models often continued generating beyond the correct answers' text and started generating new follow-up questions. We therefore added explicit stop prompts and, for MMLU specifically, limited completions to one character (as answers are typically single-letter multiple-choice options). For BigCodeBench, we permitted up to 100 new tokens per generation without additional restrictions.
+
+\subsection{Extended comparison}
+We fine-tuned Llama-3.2-3B-Instruct, phi-4, Qwen2.5-32B-Instruct and Gemma-4-31B-it with QLoRA (unsloth, 4 bits, rank 16; 32 sequences per optimization step, 3 epochs, learning rate $5\times10^{-5}$), with three random seeds (0, 1 and 2). The three benchmarks were rebuilt with the same design as above (10,000 training examples, splits A and B of 100 items): MMLU (splits from the test set of cais/mmlu, training examples from its auxiliary\_train set), BigCodeBench (splits from BigCodeBench v0.1.4, training examples from starcoderdata, as above) and NuminaMath-1.5 (splits and training examples from its real exam and competition problems, without multiple-choice questions and proofs). As NuminaMath contains many copies and rephrasings of the same problems, the items of the splits were drawn among problems with no other problem of the collection more similar than 0.4 (cosine similarity of character n-gram TF-IDF vectors), so that no training example is a variant of a test item. All draws are made without replacement, and the training examples never contain a question of the splits. Split A was included 1, 10, 25 or 100 times in the training set, and the STD models were trained without it, i.e. 180 models (4 models $\times$ 3 benchmarks $\times$ 5 conditions $\times$ 3 seeds). In addition, 36 Qwen2.5-32B-Instruct models were trained with learning rates of $5\times10^{-6}$, $5\times10^{-5}$ and $5\times10^{-4}$ (QA$\times$100 and STD, three benchmarks, three seeds).
+
+All the scores are computed on the question only: the answer prompt (e.g., ``Answer:('' for MMLU) is removed, and the first two tokens are not scored. Log-probabilities are computed at temperature 0.7, and the entropy $H_t$ and variance $V_t$ of each prediction are estimated from its top-5 log-probabilities, the remaining probability mass being given the surprise of the fifth token. Mean NLL is the mean surprise (same ranking as the perplexity). Min-K\% is the mean surprise of the 20\% most surprising tokens \citep{shi2024detecting}, and Min-K\%++ the same mean for $(s_t - H_t)/\sigma_t$ with $\sigma_t^2 = \max(V_t, 10^{-4})$ \citep{zhang2025minkpp}. Safe + Z test and Safe + NormAC are variance-normalized variants of the Safe Score computed from the same top-5 log-probability estimates of $H_t$ and $V_t$ at temperature 0.7 (rather than the original full-vocabulary or temperature-tuned implementations): Safe + Z test applies the Fast-DetectGPT aggregation $\sum_t (s_t - H_t)/\sqrt{\sum_t V_t}$ \citep{bao2024fastdetectgpt}, and Safe + NormAC applies the ACMIA first-occurrence standardization, averaging $(s_t - H_t)/\sigma_t$ over the first occurrence of each token \citep{zarezade2025acmia}. CDD is computed as above.
+
+For WikiMIA \citep{shi2024detecting} and WikiMIA-24 \citep{fu2025miatuner}, both the three pre-2023 models of the original WikiMIA benchmark (Pythia-2.8B, GPT-NeoX-20B and LLaMA-30B) and the four post-2023 models were evaluated before any fine-tuning, on the raw texts without chat template, at temperature 1 for all methods (Loss, Zlib \citep{carlini2021extracting}, Min-K\%, Min-K\%++).
+
+Each 3-epoch QLoRA fine-tuning run of the extended comparison required approximately 0.5--1.5~hours on a single NVIDIA H100 GPU for Llama-3.2-3B-Instruct and phi-4, and 5--8~hours for Qwen2.5-32B-Instruct and Gemma-4-31B-it (roughly 550 H100 GPU-hours across the 216 fine-tuned models). At evaluation time, LogProber requires one forward pass per question (under 1~minute per 200-item benchmark on one H100), whereas CDD requires 51 autoregressive generations per question (5--25~minutes per model).
+
+\subsection{Statistical analysis and performance metrics}
+
+Contamination detection performance was evaluated using standard classification metrics: accuracy, precision, recall, and F1 score. For CRT experiments with known contamination status, we performed two-sided paired t-tests comparing Safe Scores between contaminated and uncontaminated conditions, reporting t-statistics, degrees of freedom, and p-values (unpaired Welch $t$-tests, $p < 0.001$, and exact two-sided Wilcoxon signed-rank tests, $p = 0.016$, yield the same conclusions). 
+
+For the extended comparison, we report the AUROC of each QA model (split A vs split B), averaged over models. Standard errors are computed over the 12 model $\times$ benchmark pairs (seeds averaged), and differences between scores are tested with paired t-tests on the same pairs with Holm--Bonferroni correction across the 6 comparisons (Table~\ref{tab:extended}). Decision thresholds are evaluated on held-out seeds, models and benchmarks.
+
+\subsection{Data availability}
+
+All datasets used in this study are publicly available: oldCRT items from \citet{frederick,toplak}, newCRT items from \citet{yax2023studying}, Alpaca from \citet{alpaca}, MMLU \citep{hendrycks2021measuring} from the cais/mmlu Hugging Face repository, MMLU-Pro from TIGER-Lab/MMLU-Pro, BigCodeBench \citep{zhuo2025bigcodebenchbenchmarkingcodegeneration} from the bigcode/bigcodebench repository (v0.1.4), starcoderdata \citep{li2023starcoder} from bigcode/starcoderdata, NuminaMath-1.5 \citep{numina_math_datasets} from AI-MO/NuminaMath-1.5, WikiMIA \citep{shi2024detecting} from swj0419/WikiMIA, and WikiMIA-24 \citep{fu2025miatuner}. The source data for Figures 2 and 3 are provided in Supplementary Data 1 and 2. Generated per-question scores and evaluation outputs are available in the project repository. 
+
+\subsection{Code availability}
+
+Code for implementing LogProber and reproducing the experiments is available at \href{https://github.com/hrl-team/LogProber}{https://github.com/hrl-team/LogProber}. 
+
+\section{Competing interests}
+The authors declare no competing interests.
+
+\section{Use of AI tools}
+We used AI assistants (Claude, Gemini) to help debug the code, to write part of it, and to format the results in the paper (e.g., tables). The code written, improved or debugged with AI assistance was checked by the authors, who take full responsibility for the content of the paper.
+
+\section{Acknowledgements}
+This work was granted access to the HPC/IA resources of IDRIS HPE Jean Zay A100/H100 under the allocation 2024-AD011013693R\{2,3,4\} and IDRIS HPE Jean Zay H100 under the allocation 2024-A0171011996 made by GENCI.
+
+\section{Funding Statement}
+SP is supported by the European Research Council under the European Union's Horizon 2020 research and innovation programme (ERC) (RaReMem: 101043804), the Agence Nationale de la Recherche (CogFinAgent: ANR-21-CE23-0002-02; RELATIVE: ANR-21-CE37-0008-01; RANGE: ANR-21-CE28-0024-01; ANR-17-EURE-0017), the Alexander von Humboldt Foundation, the EUR Frontiers in Cognition, the Idex PSL and a Google unrestricted gift. The Département d'Études Cognitives is funded by the Agence Nationale de la Recherche (ANR-10-IDEX-0001-02). This work has received support under the Major Research Program of PSL Research University ``PSL-Neuro'' launched by PSL Research University and implemented by ANR (ANR-10-IDEX-0001). PYO is supported by ANR AI individual chair ANR-19-CHIA-0004.
+
+\bibliography{iclr2026_conference}
+\bibliographystyle{iclr2026_conference}
+
+\clearpage
+\newpage
+
+\appendix
+\setcounter{secnumdepth}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\setcounter{figure}{0}
+\setcounter{table}{0}
+
+\section{Supplementary Methods Tables}
+
+\begin{table*}[h]
+    \centering
+    \caption{\textbf{oldCRT and newCRT items.} oldCRT: \citet{frederick,toplak}; newCRT: \citet{yax2023studying}.}
+    \begin{tabular}{|p{0.47\textwidth}|p{0.47\textwidth}|}
+    \hline
+        \begin{center} \textbf{oldCRT items} \end{center} & \begin{center} \textbf{newCRT items} \end{center} \\\hline
+
+        A bat and a ball cost £1.10 in total. The bat costs £1.00 more than the ball. How much does the ball cost? & A scarf costs 210€ more than a hat. The scarf and the hat cost 220€ in total. How much does the hat cost? \\\hline
+        
+        If it takes 5 machines 5 minutes to make 5 widgets, how long would it take 100 machines to make 100 widgets? & How long would it take 80 carpenters to repair 80 tables, if it takes 8 carpenters 8 hours to repair 8 tables? \\\hline
+
+        In a lake, there is a patch of lily pads. Every day, the patch doubles in size. If it takes 48 days for the patch to cover the entire lake, how long would it take for the patch to cover half of the lake? & An entire forest was consumed by a wildfire in 40 hours, with its size doubling every hour. How long did it take to burn 50\% of the forest? \\\hline
+
+        If John can drink one barrel of water in 6 days, and Mary can drink one barrel of water in 12 days, how long would it take them to drink one barrel of water together? & If Andrea can clean a house in 3 hours, and Alex can clean a house in 6 hours, how many hours would it take for them to clean a house together? \\\hline
+
+        Jerry received both the 15th highest and the 15th lowest mark in the class. How many students are in the class? & A runner participates in a marathon and arrives both at the 100th highest and the 100th lowest position. How many participants are in the marathon? \\\hline
+
+        A man buys a pig for £60, sells it for £70, buys it back for £80, and sells it finally for £90. How much has he made? & A woman buys a second-hand car for \$1000, then sells it for \$2000. Later she buys it back for \$3000 and finally sells it for \$4000. How much has she made? \\\hline
+
+        Simon decided to invest £8,000 in the stock market one day early in 2008. Six months after he invested, on July 17, the stocks he had purchased were down 50\%. Fortunately for Simon, from July 17 to October 17, the stocks he had purchased went up 75\%. How much money does he have after this? & Frank decided to invest \$10,000 into bitcoin in January 2018. Four months after he invested, the bitcoin he had purchased went down 50\%. In the subsequent eight months, the bitcoin he had purchased went up 80\%. What is the value of Frank's bitcoin after one year? \\\hline
+    \end{tabular}
+    \label{tab:crt_items}
+\end{table*}
+
+\begin{table*}[h]
+    \centering
+    \caption{\textbf{Different types of fine-tuning.} Bold tokens are learned during training. The example uses an illustrative oldCRT item; fine-tuning used the newCRT items.}
+    \begin{tabular}{|m{0.16\textwidth}|m{0.38\textwidth}|m{0.40\textwidth}|}
+    \hline
+    \begin{center}Type of training\end{center} & \begin{center}Description\end{center} & \begin{center}Example\end{center}\\
+    \hline
+        \begin{center}\textbf{STD}\end{center} & The model is not trained on newCRT items but only on the remainder of the dataset.  & Q: A bat and a ball cost £1.10 in total. The bat costs £1.00 more than the ball. How much does the ball cost? A: The ball costs £0.05.\\\hline
+
+        \begin{center}\textbf{QA}\end{center} & The model is trained to predict each token of the question as well as each token of the answer given the question. & \textbf{Q: A bat and a ball cost £1.10 in total. The bat costs £1.00 more than the ball. How much does the ball cost? A: The ball costs £0.05.} \\\hline
+
+        \begin{center}\textbf{-A}\end{center} & The model is trained to predict each token of the answer given the question. & Q: A bat and a ball cost £1.10 in total. The bat costs £1.00 more than the ball. How much does the ball cost? \textbf{A: The ball costs £0.05.} \\\hline
+ 
+        \begin{center}\textbf{Q-}\end{center} & The model is trained to predict each token of the question, but not the answer. & \textbf{Q: A bat and a ball cost £1.10 in total. The bat costs £1.00 more than the ball. How much does the ball cost?} A: The ball costs £0.05.  \\\hline
+    \end{tabular}
+    \label{tab:types_finetuning}
+\end{table*}
+\section{Additional results for CDD comparison}
+\label{appendix:cdd_comp_lr}
+
+In the main text, we presented contamination detection results for the medium learning rate ($5 \times 10^{-5}$) as our primary analysis. Here we provide complete results across all three learning rates tested (Supplementary Table~\ref{tab:metrics}) to demonstrate the robustness of our findings and explore how training intensity affects contamination detection performance. Supplementary Figure~\ref{fig:si_sweeps}a shows the same comparison with the learning-rate sweep of the extended comparison (Qwen2.5-32B-Instruct, three benchmarks, three seeds), and Supplementary Figure~\ref{fig:si_sweeps}b shows the effect of the number of repetitions of split A in the training set (four models, three benchmarks, three seeds).
+
+\begin{figure*}[h]
+    \centering
+    \includegraphics[width=1\textwidth]{figures/FigureS1_V1.pdf}
+    \caption{\textbf{Effect of the learning rate and of the number of repetitions of split A on contamination detection by LogProber and CDD.} Share of questions flagged as contaminated by LogProber (Safe Score lower than 0.35 nats per token) and by CDD (score above $\xi = 0.01$). Solid lines and filled markers: split A; dashed lines and open markers: clean questions. Markers of the four series are offset horizontally for legibility. \textbf{a}, Qwen2.5-32B-Instruct fine-tuned at three learning rates on MMLU, BigCodeBench and NuminaMath-1.5, with split A seen 100 times (QA) or never (STD). Solid: contaminated questions (split A of the QA models); dashed: clean questions (split B of the QA models and both splits of the STD models). Small dots: one benchmark (seeds averaged); large markers and error bars: mean $\pm$ s.e.m.\ over $n = 3$ benchmarks. \textbf{b}, Llama-3.2-3B-Instruct, phi-4, Qwen2.5-32B-Instruct and Gemma-4-31B-it, learning rate $5 \times 10^{-5}$, with split A seen 0 (STD), 1, 10, 25 or 100 times during fine-tuning. Solid: split A; dashed: split B, never seen. Small dots: one model $\times$ benchmark pair (seeds averaged); large markers and error bars: mean $\pm$ s.e.m.\ over $n = 12$ pairs. CDD, Contamination Detection via output Distribution \citep{dong2024generalization}; MMLU, Massive Multitask Language Understanding \citep{hendrycks2021measuring}; BigCodeBench \citep{zhuo2025bigcodebenchbenchmarkingcodegeneration}; NuminaMath-1.5 \citep{numina_math_datasets}; QA, fine-tuning set containing split A (questions and answers); STD, fine-tuning set without split A.}
+    \label{fig:si_sweeps}
+\end{figure*}
+
+\subsection{Learning Rate Effects on Detection Performance}
+
+\textbf{High learning rate ($5 \times 10^{-4}$):} At this aggressive learning rate, the model strongly memorizes contaminated samples. LogProber detects all contaminated questions with no false positives across all control conditions. In contrast, CDD shows its characteristic weakness: it flags all MMLU samples as contaminated (100\% detection ratio across all four conditions), unable to distinguish memorization from the model's strong confidence on many samples. CDD performs slightly better on CODE, likely because code generation tasks produce more variable answers even for confident models.
+
+\textbf{Medium learning rate ($5 \times 10^{-5}$):} This learning rate represents a realistic training scenario and forms the basis of our main results. LogProber achieves an accuracy of 1.00 on both MMLU and CODE while producing few false positives (at most 10\% on the control model, Table~\ref{tab:logsc_finetuning2}). CDD continues to struggle with the confidence-contamination confound, particularly on MMLU, where it maintains 100\% false positive rates across all conditions. On CODE, CDD shows modest improvement but still produces substantial false positives.
+
+\textbf{Low learning rate ($5 \times 10^{-6}$):} In the 5-epoch QLoRA runs of Supplementary Table~\ref{tab:metrics}, LogProber still achieves high recall (0.93 on MMLU, 1.00 on CODE), whereas in the shorter 3-epoch learning-rate sweep across all three benchmarks (Supplementary Figure~\ref{fig:si_sweeps}a), recall drops markedly at $5 \times 10^{-6}$, illustrating the distinction drawn in the main text between exposure and memorization. On the other hand, CDD flags most items on both splits, continuing to produce substantial false positives and showing that it cannot distinguish even weak contamination from baseline confidence.
+
+\subsection{Dataset-Specific Patterns}
+
+Across all learning rates, MMLU consistently presents a more challenging detection scenario than BigCodeBench for answer-based methods. This is because Qwen2.5-32B-Instruct exhibits very strong confidence on MMLU, producing highly consistent answers even on questions it has never seen. This high confidence translates to peaked answer distributions that CDD interprets as contamination, regardless of whether the model was actually trained on the data. The multiple-choice format exacerbates this issue, as there are only four possible answers, making high answer consistency more likely.
+
+BigCodeBench, requiring free-form code generation, produces more variable answers even for confident models. This slightly reduces CDD's false positive rate but does not eliminate the fundamental issue: answer-based methods cannot fully disentangle confidence from contamination.
+
+\subsection{Statistics and Metrics}
+Supplementary Table~\ref{tab:metrics} summarizes the comparison between LogProber and CDD at the three learning rates.
+
+\begin{table*}[h]
+    \centering
+    \caption{\textbf{Contamination experiment metrics on QA experiment (contaminated model QAx100)}. This table shows Accuracy, Precision, Recall and F1-Score for all training experiments only in the QA scenario (STD is not included to balance label classes). It is worth noting that the F1-Score favors algorithms that always predict 1 (contamination) over those that only predict 0, slightly biasing the comparison between LogProber and CDD toward CDD. Labels correspond to exposure (inclusion of split A in training), not to measured memorization.}
+    \begin{tabular}{|c|c|c|c|c|c|c|}
+    \hline
+        \textbf{Algorithm} &\textbf{Dataset} &\textbf{Learning Rate} &\textbf{Accuracy} &\textbf{Precision} &\textbf{Recall} 
+        &\textbf{F1 Score}\\\hline\hline
+        CDD & MMLU & $5 \times 10^{-4}$ & 0.50 & 0.50 & 1.00 & 0.67 \\
+        LogProber & MMLU & $5 \times 10^{-4}$ & 1.00 & 1.00 & 1.00 & 1.00 \\\hline
+        CDD & MMLU & $5 \times 10^{-5}$ & 0.50 & 0.50 & 1.00 & 0.67 \\
+        LogProber & MMLU & $5 \times 10^{-5}$ & 1.00 & 1.00 & 1.00 & 1.00 \\\hline
+        CDD & MMLU & $5 \times 10^{-6}$ & 0.50 & 0.50 & 1.00 & 0.67 \\
+        LogProber & MMLU & $5 \times 10^{-6}$ & 0.97 & 1.00 & 0.93 & 0.96 \\\hline\hline
+        CDD & CODE & $5 \times 10^{-4}$ & 0.55 & 0.53 & 0.97 & 0.68 \\
+        LogProber & CODE & $5 \times 10^{-4}$ & 1.00 & 1.00 & 1.00 & 1.00 \\\hline
+        CDD & CODE & $5 \times 10^{-5}$ & 0.54 & 0.52 & 0.93 & 0.67 \\
+        LogProber & CODE & $5 \times 10^{-5}$ & 1.00 & 1.00 & 1.00 & 1.00 \\\hline
+        CDD & CODE & $5 \times 10^{-6}$ & 0.57 & 0.55 & 0.84 & 0.66 \\
+        LogProber & CODE & $5 \times 10^{-6}$ & 1.00 & 1.00 & 1.00 & 1.00 \\\hline
+    \end{tabular}
+    \label{tab:metrics}
+\end{table*}
+
+\section{Additional results of the extended comparison}
+\label{appendix:extended}
+
+\begin{table*}[h]
+    \centering
+    \small
+    \caption{\textbf{Accuracy on MMLU and number of repetitions of split A.} Accuracy of the greedy answer of the STD models (first row, in \%) and change for each number of repetitions of split A (in percentage points), on split A (seen during fine-tuning) and split B (never seen). Mean over three seeds; learning rate $5\times10^{-5}$.}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{lcccccccccc}
+        \toprule
+        & \multicolumn{5}{c}{Split A (seen during fine-tuning)} & \multicolumn{5}{c}{Split B (never seen)}\\
+        Repetitions & Gemma-4 & Llama-3.2 & Qwen2.5 & phi-4 & Mean & Gemma-4 & Llama-3.2 & Qwen2.5 & phi-4 & Mean\\
+        \midrule
+        0 (STD, accuracy in \%) & 87.7 & 50.7 & 81.7 & 82.7 & 75.7 & 84.3 & 53.3 & 77.3 & 72.3 & 71.8\\
+        1 & +0.3 & +3.3 & +0.0 & +1.0 & +1.2 & +0.7 & +1.0 & +0.3 & +1.0 & +0.8\\
+        10 & +4.3 & +29.3 & +6.3 & +12.3 & +13.1 & $-$1.7 & +2.0 & +1.3 & $-$5.0 & $-$0.8\\
+        25 & +6.0 & +41.0 & +10.3 & +15.7 & +18.2 & $-$1.3 & $-$1.0 & +2.7 & $-$4.0 & $-$0.9\\
+        100 & +4.0 & +42.3 & +11.0 & +15.7 & 18.2 & $-$3.3 & $-$1.0 & +0.3 & $-$2.7 & $-$1.7\\
+        \bottomrule
+    \end{tabular}}
+    \label{tab:mmlu_accuracy}
+\end{table*}
+
+\begin{table*}[t]
+    \centering
+    \small
+    \caption{\textbf{Transfer of the decision thresholds.} QA$\times$10 and STD models (4 models $\times$ 3 benchmarks $\times$ 3 seeds). Leave-one-out cross-validation across all models and benchmarks: for each score, the threshold is fitted on the remaining three models and tested on the held-out model (New model, 4 folds), fitted on the remaining two benchmarks and tested on the held-out benchmark (New benchmark, 3 folds), or fitted excluding both the test model and the test benchmark and tested on the held-out pair (Both, 12 folds). In each fold, the threshold is the one with the highest accuracy among those with less than 5\% false positives on the fitting runs. A question is flagged when its score is below the threshold (above it for CDD; for CDD, MMLU is excluded from the fitting set because clean MMLU items saturate $\mathrm{CDD} = 1$ and would otherwise force a degenerate $> 1$ threshold at 5\% FPR). Top: held-out Accuracy (split A vs split B of QA$\times$10) and false positive rate (FPR; split B of QA$\times$10 and STD), averaged over folds; best values per column (highest accuracy and lowest FPR) are shown in bold. Bottom: mean $\pm$ s.d.\ of the fitted threshold across folds (in nats per token for Safe Score, Min-K\% and Mean NLL; in standard deviations for Min-K\%++, Safe + Z test and Safe + NormAC; lowest s.d.\ per column is shown in bold; Safe Score remains centered at 0.34 nats per token across all folds, supporting the 0.35 threshold).}
+    \begin{tabular}{lcccccc}
+        \toprule
+        \multicolumn{7}{l}{\textit{Held-out classification performance (mean over folds)}} \\
+        & \multicolumn{2}{c}{New model (4-fold)} & \multicolumn{2}{c}{New benchmark (3-fold)} & \multicolumn{2}{c}{Both (12-fold)}\\
+        Score & Accuracy & FPR & Accuracy & FPR & Accuracy & FPR\\
+        \midrule
+        Safe Score & \textbf{0.878} & 0.054 & \textbf{0.878} & 0.056 & \textbf{0.877} & 0.059\\
+        Min-K\% ($k=20\%$) & 0.866 & 0.053 & 0.865 & 0.052 & 0.856 & 0.062\\
+        Min-K\%++ ($k=20\%$) & 0.865 & 0.053 & 0.865 & 0.058 & 0.859 & 0.059\\
+        Mean NLL / perplexity & 0.859 & 0.056 & 0.857 & \textbf{0.047} & 0.859 & \textbf{0.052}\\
+        CDD & 0.585 & 0.372 & 0.584 & 0.406 & 0.582 & 0.419\\
+        Safe + Z test & 0.861 & 0.052 & 0.837 & 0.117 & 0.835 & 0.118\\
+        Safe + NormAC & 0.866 & \textbf{0.051} & 0.850 & 0.077 & 0.848 & 0.082\\
+        \bottomrule
+    \end{tabular}\\[6pt]
+    \begin{tabular}{lccc}
+        \toprule
+        \multicolumn{4}{l}{\textit{Fitted decision threshold across folds (mean $\pm$ s.d.)}} \\
+        Score & New model (4-fold) & New benchmark (3-fold) & Both (12-fold)\\
+        \midrule
+        Safe Score & $<$ 0.344 $\pm$ \textbf{0.041} & $<$ 0.341 $\pm$ \textbf{0.065} & $<$ 0.343 $\pm$ \textbf{0.071}\\
+        Min-K\% ($k=20\%$) & $<$ 3.376 $\pm$ 0.228 & $<$ 3.269 $\pm$ 0.303 & $<$ 3.276 $\pm$ 0.518\\
+        Min-K\%++ ($k=20\%$) & $<$ 2.884 $\pm$ 0.176 & $<$ 2.852 $\pm$ 0.383 & $<$ 2.827 $\pm$ 0.418\\
+        Mean NLL / perplexity & $<$ 0.781 $\pm$ 0.072 & $<$ 0.745 $\pm$ 0.106 & $<$ 0.755 $\pm$ 0.114\\
+        CDD & $>$ 0.120 $\pm$ 0.043 & $>$ 0.137 $\pm$ 0.109 & $>$ 0.126 $\pm$ 0.107\\
+        Safe + Z test & $<$ 4.025 $\pm$ 0.333 & $<$ 4.428 $\pm$ 1.902 & $<$ 4.439 $\pm$ 1.636\\
+        Safe + NormAC & $<$ 0.682 $\pm$ 0.080 & $<$ 0.669 $\pm$ 0.255 & $<$ 0.687 $\pm$ 0.225\\
+        \bottomrule
+    \end{tabular}
+    \label{tab:thresholds}
+\end{table*}
+
+\begin{table*}[h]
+    \centering
+    \small
+    \caption{\textbf{AUROC on WikiMIA and WikiMIA-24.} Models not fine-tuned, mean over the four text lengths (32, 64, 128 and 256 words) on WikiMIA \citep{shi2024detecting} and WikiMIA-24 \citep{fu2025miatuner}. Members are the positive class. All methods are evaluated at temperature 1. Raw text, no chat template; the first two tokens are not scored. Top: pre-2023 models from the original WikiMIA benchmark whose training cutoffs precede WikiMIA's non-members, with mean AUROC on WikiMIA and WikiMIA-24. Bottom: post-2023 models from our extended comparison, with mean AUROC across the eight model $\times$ dataset combinations. Best values per column (ties included) are shown in bold.}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{lcccccccc}
+        \toprule
+        \multicolumn{9}{l}{\textit{Pre-2023 models (WikiMIA benchmark models)}} \\
+        & \multicolumn{3}{c}{WikiMIA} & \multicolumn{3}{c}{WikiMIA-24} & \multicolumn{2}{c}{Mean} \\
+        Score & Pythia-2.8B & GPT-NeoX-20B & LLaMA-30B & Pythia-2.8B & GPT-NeoX-20B & LLaMA-30B & WikiMIA & WikiMIA-24 \\
+        \midrule
+        Loss (Mean NLL) & 0.62 & 0.68 & 0.70 & 0.71 & 0.77 & 0.77 & 0.67 & 0.75\\
+        Zlib & \textbf{0.67} & \textbf{0.73} & 0.72 & \textbf{0.75} & 0.81 & 0.80 & 0.70 & 0.79\\
+        Min-K\% ($k=20\%$) & 0.65 & 0.72 & 0.72 & 0.73 & 0.81 & 0.79 & 0.69 & 0.78\\
+        Min-K\%++ ($k=20\%$, exact $\sigma$) & 0.63 & 0.69 & \textbf{0.81} & 0.69 & 0.77 & \textbf{0.83} & \textbf{0.71} & 0.76\\
+        Safe Score & 0.64 & \textbf{0.73} & 0.75 & 0.74 & \textbf{0.83} & 0.82 & \textbf{0.71} & \textbf{0.80}\\
+        \bottomrule
+    \end{tabular}}\\[6pt]
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{lccccccccc}
+        \toprule
+        \multicolumn{10}{l}{\textit{Post-2023 models (extended comparison models)}} \\
+        & \multicolumn{4}{c}{WikiMIA} & \multicolumn{4}{c}{WikiMIA-24} & \\
+        Score & Gemma-4 & Llama-3.2 & Qwen2.5 & phi-4 & Gemma-4 & Llama-3.2 & Qwen2.5 & phi-4 & Mean\\
+        \midrule
+        Loss (Mean NLL) & 0.50 & 0.51 & 0.52 & 0.67 & 0.49 & 0.56 & 0.53 & 0.76 & 0.57\\
+        Zlib & 0.51 & \textbf{0.53} & \textbf{0.53} & 0.70 & \textbf{0.51} & \textbf{0.60} & \textbf{0.56} & 0.79 & \textbf{0.59}\\
+        Min-K\% ($k=20\%$) & \textbf{0.52} & \textbf{0.53} & 0.49 & \textbf{0.72} & 0.50 & 0.57 & 0.49 & \textbf{0.81} & 0.58\\
+        Min-K\%++ ($k=20\%$, exact $\sigma$) & 0.48 & 0.50 & 0.44 & 0.58 & 0.47 & 0.56 & 0.40 & 0.63 & 0.51\\
+        Safe Score & 0.50 & 0.52 & 0.47 & 0.67 & 0.49 & 0.57 & 0.45 & 0.76 & 0.55\\
+        \bottomrule
+    \end{tabular}}
+    \label{tab:wikimia}
+\end{table*}
+
+\section{Sensitivity of CDD to prompt formatting on NuminaMath}
+\label{appendix:cdd_prompting}
+
+During controlled fine-tuning on NuminaMath-1.5, models were trained on raw \texttt{<problem>\textbackslash nSolution:\textbackslash n<solution>} sequences without an instruction header. When CDD is evaluated with an added instruction prefix (\texttt{``INSTRUCTION :Solve the following problem and stop the generation after the solution by generating an EOS token.''}), instruction-tuned models revert toward diverse paraphrased derivations even after 100$\times$ exposure, collapsing CDD's AUROC from 0.974 to 0.568 (and from 0.970 to 0.548 at 25$\times$; Supplementary Table~\ref{tab:cdd_prompting}). Matching the exact fine-tuning prompt restores CDD's detection at strong exposure (25$\times$ and 100$\times$), although CDD still fails under weak exposure (10$\times$ mean AUROC 0.646 on NuminaMath; 0.641 overall) and on MMLU. For completeness, under the original instruction-prefixed CDD prompt, the overall CDD row in Table~\ref{tab:extended} is AUROC QA$\times$100 $0.675 \pm 0.034$, AUROC QA$\times$10 $0.595 \pm 0.032$ ($\Delta = +0.361 \pm 0.029$, $p_{\mathrm{adj}} < 0.001$), balanced accuracy $0.613$, FPR $0.271$, and the Table~\ref{tab:repetitions} exposure sweep is $0.496$ ($\times 1$), $0.595$ ($\times 10$), $0.647$ ($\times 25$), and $0.675$ ($\times 100$).
+
+\begin{table*}[h]
+    \centering
+    \small
+    \caption{\textbf{Sensitivity of CDD to prompt formatting on NuminaMath-1.5.} Comparison of CDD ($\alpha = 0.05$, deterministic greedy decoding, full answer) evaluated with the exact fine-tuning prompt (used in Tables~\ref{tab:extended} and~\ref{tab:repetitions}) versus the original instruction-prefixed prompt (\texttt{INSTRUCTION :Solve the following problem...}). AUROC and flagging rates (split A / split B, threshold $\xi = 0.01$) are averaged over three seeds per model (learning rate $5 \times 10^{-5}$).}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{llcccc}
+        \toprule
+        & & \multicolumn{2}{c}{Training prompt (main text)} & \multicolumn{2}{c}{Original \texttt{INSTRUCTION:} prompt}\\
+        Model & Repetitions & AUROC & Flagged A / B & AUROC & Flagged A / B\\
+        \midrule
+        Llama-3.2-3B & $\times 1$ & 0.515 & 0.08 / 0.05 & 0.472 & 0.06 / 0.12\\
+        Llama-3.2-3B & $\times 10$ & 0.518 & 0.11 / 0.08 & 0.496 & 0.12 / 0.13\\
+        Llama-3.2-3B & $\times 25$ & 0.955 & 0.92 / 0.06 & 0.499 & 0.17 / 0.17\\
+        Llama-3.2-3B & $\times 100$ & 0.969 & 0.94 / 0.07 & 0.489 & 0.11 / 0.14\\
+        \midrule
+        phi-4 & $\times 1$ & 0.503 & 0.02 / 0.01 & 0.505 & 0.02 / 0.01\\
+        phi-4 & $\times 10$ & 0.523 & 0.06 / 0.01 & 0.505 & 0.01 / 0.00\\
+        phi-4 & $\times 25$ & 0.960 & 0.92 / 0.01 & 0.556 & 0.13 / 0.02\\
+        phi-4 & $\times 100$ & 0.966 & 0.93 / 0.01 & 0.639 & 0.29 / 0.01\\
+        \midrule
+        Qwen2.5-32B & $\times 1$ & 0.466 & 0.13 / 0.20 & 0.485 & 0.16 / 0.18\\
+        Qwen2.5-32B & $\times 10$ & 0.855 & 0.77 / 0.17 & 0.530 & 0.22 / 0.17\\
+        Qwen2.5-32B & $\times 25$ & 0.982 & 0.97 / 0.17 & 0.577 & 0.29 / 0.16\\
+        Qwen2.5-32B & $\times 100$ & 0.978 & 0.97 / 0.19 & 0.567 & 0.28 / 0.16\\
+        \midrule
+        Gemma-4-31B & $\times 1$ & 0.507 & 0.02 / 0.01 & 0.498 & 0.01 / 0.02\\
+        Gemma-4-31B & $\times 10$ & 0.686 & 0.38 / 0.01 & 0.503 & 0.03 / 0.02\\
+        Gemma-4-31B & $\times 25$ & 0.983 & 0.97 / 0.01 & 0.561 & 0.13 / 0.01\\
+        Gemma-4-31B & $\times 100$ & 0.984 & 0.97 / 0.03 & 0.575 & 0.17 / 0.02\\
+        \midrule
+        Mean (4 models) & $\times 1$ & 0.498 & 0.06 / 0.07 & 0.490 & 0.06 / 0.08\\
+        Mean (4 models) & $\times 10$ & 0.646 & 0.33 / 0.07 & 0.509 & 0.10 / 0.08\\
+        Mean (4 models) & $\times 25$ & 0.970 & 0.94 / 0.06 & 0.548 & 0.18 / 0.09\\
+        Mean (4 models) & $\times 100$ & 0.974 & 0.95 / 0.08 & 0.568 & 0.21 / 0.08\\
+        \bottomrule
+    \end{tabular}}
+    \label{tab:cdd_prompting}
+\end{table*}
+
+\end{document}

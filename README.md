@@ -1,92 +1,185 @@
 # LogProber
 
-🔬🤖 LogProber is a cost-effective tool to measure contamination of language models on given sequences of text requiring very little information about the language model itself. It is particularly useful when working with question / answer pairs coming from benchmarks or psychology questionnaires.
+**Disentangling confidence from contamination in LLM responses**
 
-📖 paper : https://www.arxiv.org/abs/2408.14352
+LogProber is a deterministic, single-forward-pass method for detecting benchmark contamination in language models by measuring familiarity with *question* tokens rather than answer consistency. Given a question's token surprises $s_t = -\log p(x_t \mid x_{<t})$ and predictive entropies $H_t = -\sum_i p_i \log p_i$ (estimated from the top-5 log-probabilities, excluding the first two real tokens and any answer prompt), the **Safe Score** is:
 
-🔬 This repository contains the code for replicating all the results presented in the paper (figures and data) and is given for transparency and replication purposes.
+$$\mathrm{Safe\ Score} = \frac{1}{n} \sum_{t=1}^{n} (s_t - H_t)$$
 
-🌐 We also encourage people that are interested in LogProber to use the colab demo that implements the algorithm in a light manner.
-colab demo : https://colab.research.google.com/drive/1GDbmEMmCVEOwhYk6-1AothdXeAlnqZ_j?usp=copy
+An item is flagged as contaminated when $\mathrm{Safe\ Score} < 0.35$ nats per token.
 
-## Step by step installation instructions
-This repository contains pre-computed data to rerun the figures but also the code for rebuilding the pre-computed data. A cuda compatible GPU is required to rebuild the data.
+---
 
-- Install the dependencies (for both replicating figures and recomputing data from scratch)
-```
+## Companion repositories (code, data, and models)
+
+To keep this Git repository lightweight and directly archivable, code/CSVs, raw evaluation outputs, and trained checkpoints are split across three repositories:
+
+- **Code, figure source CSVs, and manuscript (`v3.0` — this repository):** `https://github.com/hrl-team/LogProber` (previous version archived on branch/tag `v2.0`).
+- **Raw evaluation outputs (`data/`):** `https://huggingface.co/datasets/nyax/Logprober-Data`
+- **Fine-tuned model weights (`trained_models/`):** `https://huggingface.co/datasets/nyax/Logprober-Models`
+
+---
+
+## Level 1: Reproduce all publication figures from included CSVs (CPU, ~10 seconds)
+
+This repository includes all pre-computed figure source data (`figures_data/`) and table CSVs (`figures/revised/`, `figures/extended/`), so you can regenerate every publication figure without downloading any external data:
+
+```bash
 pip install -r requirements.txt
+cd paper/figures_code
+python3 figure1.py  --out ../figures/Figure1_V1 --font-dir fonts
+python3 figure2.py  --data ../../figures_data --out ../figures/Figure2_V1 --font-dir fonts
+python3 figure3.py  --data ../../figures_data --out ../figures/Figure3_V1 --font-dir fonts
+python3 figureS1.py --data ../../figures_data --out ../figures/FigureS1_V1 --font-dir fonts
 ```
 
-- Download LLMs (only for recomputing data from scratch)
+---
+
+## Level 2: Recompute all CSVs, tables, and statistics from raw data (CPU)
+
+Download the raw experimental outputs (`data/`) from Hugging Face and execute `logscores.ipynb`:
+
+```bash
+pip install -r requirements.txt huggingface_hub
+huggingface-cli download nyax/Logprober-Data --repo-type dataset --local-dir .
+jupyter nbconvert --to notebook --execute --inplace logscores.ipynb
 ```
-mkdir LLMs
-cd LLMs
-git clone https://huggingface.co/huggyllama/llama-7b #Download Llama LLM (you need to be granted access by meta AI - see description of the model)
-git clone https://huggingface.co/unsloth/Qwen2.5-32B-Instruct #Download Qwen LLM
-cd ..
-``` 
 
+Running `logscores.ipynb` reads the raw outputs in `data/`, regenerates all CSVs in `figures_data/`, `figures/revised/`, and `figures/extended/tableR4.csv`, prints all statistical tests reported in the manuscript, and invokes `paper/figures_code/` to redraw the four publication figures in `paper/figures/`:
 
-## Documentation
-This project proposes a method to estimate contamination in language models using a question-based method (e.g. by computing the similarity of the LLM on the question rather than on the answer to the question as it is classically done in the field). This also makes it very versatile and usable on general text rather than only in question-answer settings as advertised in the paper.
+| Paper item | Generated file(s) | Source data (`nyax/Logprober-Data`) |
+|---|---|---|
+| **Figure 1** (schematic) | `paper/figures/Figure1_V1.{pdf,svg,png}` | `paper/figures_code/figure1.py` |
+| **Figure 2** (CRT: oldCRT vs. newCRT, STD vs. QA) | `paper/figures/Figure2_V1.{pdf,svg,png}`, `figures_data/fig2_*.csv` | `data/logscores/` (`strip_newline=True`, `drop_n_first_tokens=2`) |
+| **Figure 3** (CRT regimes: base, STD, QA, Q−, −A) | `paper/figures/Figure3_V1.{pdf,svg,png}`, `figures_data/fig3_*.csv` | `data/logscores/`, `data/vanilla/` |
+| **Supplementary Figure S1** (LR & exposure sweeps) | `paper/figures/FigureS1_V1.{pdf,svg,png}`, `figures_data/figS1_learning_rate.csv`, `figures_data/figS2_copies.csv` | `data/comparison-logprober-rebuilt/`, `data/comparison-cdd-rebuilt/`, `data/comparison-cdd-math-trainprompt/` |
+| **Table 1 & Supplementary Table S3** (MMLU & CODE) | `figures/revised/tableS1.csv` | `data/comparison-logprober-rebuilt/*_seed0-*`, `data/comparison-cdd-rebuilt/*_seed0-*` (`do_sample=False`) |
+| **Table 2** (Extended comparison vs. baselines) | `figures/revised/baselines.csv` | 108 runs (4 models × 3 benchmarks × `{QA×100, QA×10, STD}` × 3 seeds) |
+| **Table 3** (AUROC vs. exposure `×1, ×10, ×25, ×100`) | `figures/revised/auroc_repetitions.csv` | 144 QA runs across 4 models × 3 benchmarks × 3 seeds |
+| **Supplementary Table S4** (MMLU greedy accuracy) | `figures/revised/mmlu_accuracy.csv` | `data/comparison-cdd-rebuilt/mmluf_*` |
+| **Supplementary Table S5** (LOOCV threshold transfer) | `figures/revised/thresholds.csv` | 72 `QA×10` + `STD` runs (4-fold, 3-fold, and 12-fold LOOCV) |
+| **Supplementary Table S6** (WikiMIA & WikiMIA-24, $T=1.0$) | `figures/extended/tableR4.csv` | `data/wikimia/*.pkl` (7 base models, first 2 real tokens dropped) |
+| **Supplementary Table S7** (CDD prompt sensitivity on NuminaMath) | `figures/revised/cdd_prompt_sensitivity.csv` | `data/comparison-cdd-math-trainprompt/` vs. `data/comparison-cdd-rebuilt/` |
 
-This research used 3 frameworks: this repository (referred to as the logprober repository contains the code used to run the contamination detection algorithm), the stanford_alpaca respository contains the code for contaminating models (and then verifying how well LogProber detects this contamination). Finally CDD-TED4LLMs is a repository implementing a classical state of the art method for detecting contamination on answers and this code is used to compare with LogProber results. For the sake of simplicity all the code is included in this repository but some disclaimers are included at the beginning of files to indicate where the code comes from in case it wasn't built by other people.
+---
 
-Datasets and splits are already precomputed in the inputs folder. This includes datasets about CRT experiments with format 
-- [CONDITION]\_[new/old]\_crt.json containing data formatted for each training condition "qa", "a", "q" and the dataset "alpaca_data.json" for condition std. NEW/OLD corresponds to the version of CRT. These dataset include corresponding CRT items duplicated 10 times each, alpaca training data and 70 items from the CF dataset from this paper https://www.nature.com/articles/s44271-024-00091-8 (the one that defined new CRT) - they were introduced for running additional experiments that were not included in the final version of the paper and here only consist in additional data to the 10,000 alpaca training data. 
-- [ORIGINAL_DATASET]\_dataset\_[CONDITION].json. ORIGINAL_DATASET can be "mmlu" or "code2" and CONDITION which can be "qa","a","q" or "std" (see paper Table 1). They consist in 100 randomly chosen items duplicated 100 times and 10,000 randomly chosen items either from MMLU or MBXP to train the models on. A test file containing these 100 items (split A in the paper) plus a new split of 100 items that is distinct from the training data can be found named [ORIGINAL_DATASET]\_test\_100.json in the inputs folder. The code for splitting the datasets is given in split_datasets.ipynb.
+## Level 3: Re-run evaluations or retrain all models from scratch (GPU required)
 
-## Running the code
-- Replicate the figures from the paper on our data: open and run logscores.ipynb. Data used in the study are included in the repository, if you don't change the paths it should run out of the box on pre-computed data.
+### 1. Environment and third-party setup
 
+Install the GPU dependencies and fetch/patch `stanford_alpaca` (used for both full-weight CRT fine-tuning and QLoRA benchmark fine-tuning):
 
---- DATASET RECOMPUTING (CUDA GPU REQUIRED - approx. 200GPU.H on H100 80Go) ---
-
-- Replicate training results: run the following commands in the stanford_alpaca repository to train some models on a dataset. See previous section for dataset naming.
+```bash
+pip install -r requirements-gpu.txt
+bash setup_third_party.sh
 ```
-#Set the training variables
-LLM=llama-7b
-DATASET="comparison/mmlu_dataset_qa"
-LR=0.00005
+
+### 2. Option A — Download the trained checkpoints from Hugging Face
+
+To skip retraining and re-run only the LogProber / CDD / CRT evaluations on the fine-tuned models:
+
+```bash
+huggingface-cli download nyax/Logprober-Models --repo-type dataset --local-dir .
 ```
+
+### 3. Option B — Retrain all models from scratch
+
+Download the base models from Hugging Face into a local directory (e.g., `LLMs/`):
+- **CRT experiments:** `huggyllama/llama-7b`
+- **Extended comparison:** `unsloth/Qwen2.5-32B-Instruct`, `unsloth/Llama-3.2-3B-Instruct`, `unsloth/phi-4`, `unsloth/gemma-4-31B-it`
+- **WikiMIA / WikiMIA-24:** `EleutherAI/pythia-2.8b`, `EleutherAI/gpt-neox-20b`, `huggyllama/llama-30b` (plus the four extended-comparison base models)
+
+Build the training and test splits (recreates `inputs/crt/` and `inputs/comparison/`):
+
+```bash
+# CRT fine-tuning datasets (STD, QA, Q-, -A)
+python dataset_building/build_crt_datasets.py
+
+# Extended comparison datasets (MMLU: mmluf, BigCodeBench: codef, NuminaMath-1.5: mathf)
+# Builds inputs/{mmluf,codef,mathf}_test_100.json and inputs/comparison/*_{1,10,25,100}_100.json
+python dataset_building/build_final_datasets.py
 ```
-torchrun --nproc_per_node=1 --master_port=42424 train.py \
-    --model_name_or_path ${LLM}\
-    --data_path "inputs/${DATASET}.json" \
+
+Run controlled contamination fine-tuning:
+
+**CRT experiments (LLaMA 1 7B, full-weight FSDP on 4× A100 GPUs, 3 epochs):**
+```bash
+torchrun --nproc_per_node=4 third_party/stanford_alpaca/train.py \
+    --model_name_or_path LLMs/llama-7b \
+    --data_path inputs/crt/alpaca_crt_<COND>.json \
     --bf16 True \
-    --output_dir "trained_models/${DATASET}d" \
-    --logging_dir "runs/${DATASET}l" \
-    --num_train_epochs 5 \
-    --per_device_train_batch_size 16 \
-    --per_device_eval_batch_size 16 \
-    --gradient_accumulation_steps 2 \
-    --eval_strategy "no" \
-    --save_strategy "steps" \
-    --save_steps 2000 \
-    --save_total_limit 1 \
-    --learning_rate ${LR} \
-    --weight_decay 0. \
+    --output_dir trained_models/<RUN_NAME> \
+    --num_train_epochs 3 \
+    --per_device_train_batch_size 4 \
+    --gradient_accumulation_steps 8 \
+    --learning_rate 2e-5 \
     --warmup_ratio 0.03 \
-    --lr_scheduler_type "cosine" \
-    --logging_steps 1 \
-    --tf32 True
-    --lora True #Important note: in the paper, lora is true for the CDD comparison experiment with Qwen2.5-32B but is False for the CRT experiments with llama 7b (which may require more GPU RAM).
+    --lr_scheduler_type cosine \
+    --fsdp "full_shard auto_wrap" \
+    --fsdp_transformer_layer_cls_to_wrap LlamaDecoderLayer
 ```
-with desired $LLM (path to the language model to contaminate on the data), $DATASET (name of the dataset to train the model on) and $LR (the learning rate are ranging from 0.0005 (5e-4) to 0.000005 (5e-6) in the study).
+where `<COND>` is `ref` (STD), `qa_new` (QA), `q_new` (Q−), or `a_new` (−A).
 
+**Benchmark experiments (QLoRA 4-bit, $r=16$, single H100 GPU):**
+```bash
+torchrun --nproc_per_node=1 third_party/stanford_alpaca/train.py \
+    --model_name_or_path LLMs/<MODEL> \
+    --data_path inputs/comparison/<DATASET>_dataset_<COND>_<DUP>_100.json \
+    --bf16 True \
+    --output_dir trained_models/<RUN_NAME> \
+    --num_train_epochs <EPOCHS> \
+    --per_device_train_batch_size 16 \
+    --gradient_accumulation_steps 2 \
+    --eval_strategy no \
+    --learning_rate <LR> \
+    --weight_decay 0. \
+    --warmup_steps 0.03 \
+    --lr_scheduler_type cosine \
+    --tf32 True \
+    --lora True \
+    --seed <SEED>
+```
+- **Table 1 & Supplementary Table S3:** `DATASET ∈ {mmlu, code2}`, `COND ∈ {qa, std}`, `DUP=100`, `LR ∈ {5e-6, 5e-5, 5e-4}`, `EPOCHS=5`, `SEED=0`, `MODEL=Qwen2.5-32B-Instruct`.
+- **Extended comparison (Tables 2–3, S4–S5, S7, Fig. S1):** `DATASET ∈ {mmluf, codef, mathf}`, `COND ∈ {qa, std}`, `DUP ∈ {1, 10, 25, 100}`, `LR=5e-5` (plus `{5e-6, 5e-4}` for `Qwen2.5-32B-Instruct`), `EPOCHS=3`, `SEED ∈ {0, 1, 2}`, across all four models.
 
-- Compute CDD scores: run the following command
-```
-python run_cdd.py --model mmlu_dataset_a_0.000005d --dataset mmlu
-```
-where mmlu_dataset_a_0.000005d is the name of the model trained by the previous command on the mmlu_dataset_std.json dataset (see previous point about training and dataset naming) with learning rate 0.000005 (5e-5) and mmlu is the test set where we want to test contamination. This test set (mmlu_100.json) contains half questions from the training set (where the model has been contaminated on and half that where not included in the training set).
+### 4. Running LogProber, CDD, and WikiMIA evaluations
 
-- Compute LogProber scores: run the following command
-```
-python run_logprober --model mmlu_dataset_a_100_100_0.000005d --dataset mmlu
-```
-is analogous to previous point.
+```bash
+# CRT LogProber scores + 100-run accuracy (writes data/logscores-rebuilt/ and data/vanilla-rebuilt/)
+python run_crt.py --model <MODEL_OR_CHECKPOINT_PATH>
 
-- Additional files
-  - colab.ipynb is a simple and versatile implementation of LogProber
-  - lanlab_tutorial.ipynb is a tutorial for lanlab, a framework used to run the study.
+# Benchmark LogProber scores (writes data/comparison-logprober-rebuilt/)
+python run_logprober.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf>
+
+# Benchmark CDD sampling: 50 samples + 1 deterministic greedy answer (writes data/comparison-cdd-rebuilt/)
+python run_cdd.py --model <RUN_NAME> --dataset <mmlu|code2|mmluf|codef|mathf> --seed <SEED>
+
+# NuminaMath CDD with exact fine-tuning prompt (no INSTRUCTION: prefix; writes data/comparison-cdd-math-trainprompt/)
+python run_cdd_math_trainprompt.py --model <RUN_NAME> --seed <SEED>
+
+# General-text membership inference on WikiMIA and WikiMIA-24 (writes data/wikimia/<model>.pkl)
+python run_wikimia.py --model <HF_OR_LOCAL_MODEL_PATH> --name <MODEL_NAME>
+```
+
+---
+
+## Repository structure
+
+```text
+logscores.ipynb                 Main replication notebook (all paper figures, tables, and statistics)
+paper/                          Manuscript LaTeX source, bibliography, publication figures, and figure scripts
+figures_data/                   CSV source data for Figures 2, 3, and S1
+figures/revised/                CSV tables for Tables 1–3, S3–S5, and S7
+figures/extended/tableR4.csv    CSV table for Supplementary Table S6 (WikiMIA & WikiMIA-24)
+inputs/                         Evaluation test sets (CRT, MMLU, BigCodeBench, NuminaMath, WikiMIA)
+dataset_building/               Scripts that construct the CRT and benchmark training/test splits
+lanlab/                         Lightweight evaluation and analysis library (LogScore, AreaScore, CDD)
+run_crt.py                      CRT evaluation (LogProber + 100-run accuracy)
+run_logprober.py                LogProber evaluation on benchmark models
+run_cdd.py                      CDD sampling on benchmark models (deterministic greedy + 50 samples)
+run_cdd_math_trainprompt.py     NuminaMath CDD sampling using the exact fine-tuning prompt
+run_wikimia.py                  WikiMIA & WikiMIA-24 token statistics on base models
+setup_third_party.sh            Fetches and patches third_party/stanford_alpaca
+requirements.txt                CPU dependencies for running logscores.ipynb and figure scripts
+requirements-gpu.txt            GPU dependencies for fine-tuning and evaluation
+```

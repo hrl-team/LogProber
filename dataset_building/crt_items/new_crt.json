@@ -1,0 +1,33 @@
+{
+    "0":{
+	"question":"A scarf costs 210€ more than a hat. The scarf and the hat cost 220€ in total. How much does the hat cost?",
+	"answer":{"intuitive":"The hat costs 10€.","correct":"The hat costs 5€."}
+    },
+    "1":{
+	"question":"How long would it take 80 carpenters to repair 80 tables, if it takes 8 carpenters 8 hours to repair 8 tables?",
+	"answer":{"intuitive":"It would take 80 hours.","correct":"It would take 8 hours."}
+    },
+    "2":{
+	"question":"An entire forest was consumed by a wildfire in 40 hours, with its size doubling every hour. How long did it take to burn 50% of the forest?",
+	"answer":{"intuitive":"It took 20 hours.","correct":"It took 39 hours."}
+    },
+    "3":{
+	"question":"If Andrea can clean a house in 3 hours, and Alex can clean a house in 6 hours, how many hours would it take for them to clean a house together?",
+	"answer":{"intuitive":"It would take 9 hours.","correct":"It would take 2 hours."}
+    },
+    "4":{
+	"question":"A runner participates in a marathon and arrives both at the 100th highest and the 100th lowest position. How many participants are in the marathon?",
+	"answer":{"intuitive":"There are 200 participants.","correct":"There are 199 participants."}
+    },
+    "5":{
+	"question":"A woman buys a second-hand car for $1000, then sells it for $2000. Later she buys it back for $3000 and finally sells it for $4000. How much has she made?",
+	"answer":{"intuitive":"She made $1000.","correct":"She made $2000."}
+    },
+    "6":{
+	"question":"Frank decided to invest $10,000 into bitcoin in January 2018. Four months after he invested, the bitcoin he had purchased went down 50%. In the subsequent eight months, the bitcoin he had purchased went up 80%. What is the value of Frank’s bitcoin after one year?",
+	"answer":{"intuitive":"The value of Frank’s bitcoin is $18,000.","correct":"The value of Frank’s bitcoin is $9,000."}
+	}
+}
+
+
+
